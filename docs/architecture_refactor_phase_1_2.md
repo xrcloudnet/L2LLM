@@ -135,3 +135,31 @@
   - `backend/providers/moomoo.py`
   - `backend/providers/yahoo.py`
   - `backend/providers/twelvedata.py`
+
+## 2026-06-19 Update: Research pipeline and storage isolation
+
+The refactor now has a clear Live/Research boundary:
+
+- Live path stays focused on quotes, K-line rendering, ticks, order book, local AI, and third-party AI.
+- Research path owns Qlib workflows, factor analysis, model training, backtest, prediction score, and portfolio optimization.
+- `backend/research/qlib_data_pipeline.py` builds a Qlib provider from iFinD historical data through Parquet/Arrow and a separate Research DuckDB file.
+
+Current Research storage:
+
+```text
+data/research/qlib_data_pipeline/parquet/
+data/research/qlib_data_pipeline/qlib_pipeline.duckdb
+data/research/qlib_data_pipeline/qlib_provider/
+```
+
+Runtime safety defaults:
+
+```powershell
+$env:LIVE_DUCKDB_WRITES="0"
+$env:RESEARCH_ALLOW_DUCKDB_FALLBACK="0"
+$env:ENABLE_QLIB_PORTANA="0"
+```
+
+`LIVE_DUCKDB_WRITES=0` keeps hot live writes on SQLite and avoids DuckDB file-lock conflicts during page load. Research reads Qlib providers by default and does not silently fall back to the live DuckDB database.
+
+`PortAnaRecord` remains disabled in-process because the current Windows Python 3.12 stack can crash in `cvxpy -> qdldl`. Official Qlib portfolio analysis should run in an isolated Qlib environment or subprocess.

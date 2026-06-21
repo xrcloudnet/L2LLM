@@ -1224,14 +1224,15 @@ function schedule() {
 els.form.addEventListener("submit", (event) => {
   event.preventDefault();
   const symbol = els.symbol.value.trim().toUpperCase() || "AAPL";
+  const symbolChanged = state.realtimeSymbol !== symbol;
   console.info(`[market] submit ${symbol}`);
   state.requestedSymbol = symbol;
-  resetRealtime(symbol);
+  if (symbolChanged) resetRealtime(symbol);
   resetThirdPartyRetry();
   state.analysisAbort?.abort();
   state.analysisInFlight = false;
   refresh();
-  schedule();
+  if (symbolChanged) schedule();
 });
 
 els.tradeForm.addEventListener("submit", (event) => {

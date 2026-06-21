@@ -1,10 +1,15 @@
-# L2LLM 项目函数、功能与 UML 结构说明
+# L2LLM 函数、功能与 UML 结构说明
 
-更新时间：2026-06-11
+更新时间：2026-06-16
 
 ## 项目概览
 
-L2LLM 是一个本地股票行情研究面板。后端使用 FastAPI，前端使用原生 HTML/CSS/JavaScript，支持中国 A 股、美股、港股三类市场。系统包含行情、盘口、K线、秒级 tick、主图 MACD、秒级 MACD、DDE 资金流、本地 AI 判断、第三方 OpenAI/Gemini 复核、仓位管理、Redis 高频缓存，以及 SQLite + DuckDB 本地历史存储。
+L2LLM 是一个本地股票行情研究与 AI 辅助判断系统。当前主线架构为：
+
+- 后端：FastAPI + Pandas + AKShare/iFinD/Moomoo/Yahoo/Twelve Data + Redis + SQLite/DuckDB + OpenAI/Gemini。
+- 新前端：React + TypeScript + PixiJS + REST + WebSocket。
+- 本地 AI：模块化规则引擎，负责主图 MACD、秒级 MACD、DDE、Wyckoff、K线形态和综合判断。
+- 第三方 AI：Chart 与 Micro 两个独立模块，后台低频请求，不阻塞本地 AI。
 
 系统输出仅用于行情研究和策略辅助，不构成投资建议。
 
@@ -13,521 +18,284 @@ L2LLM 是一个本地股票行情研究面板。后端使用 FastAPI，前端使
 ```text
 L2LLM/
   backend/
-    main.py                 # FastAPI 主程序、行情源、指标、AI 分析、仓位管理
-    db.py                   # SQLite/DuckDB 表结构、历史保存与查询
+    main.py                 # FastAPI 路由、数据源编排、第三方 AI、WebSocket
     cache_store.py          # Redis 高频缓存封装
-    test.py                 # 环境检查脚本
-  data/
-    l2llm.db                # SQLite 本地历史库
-    l2llm.duckdb            # DuckDB 本地分析库
-    portfolio.json          # 本地仓位与交易记录
-  docs/
-    project_functions_uml.md
-    tech.md
-    mindmap.md
-    quant-architecture.md
-  public/
-    index.html              # 页面结构
-    app.js                  # 前端请求、绘图、渲染与秒级 MACD
-    styles.css              # 页面样式
+    db.py                   # SQLite + DuckDB 历史存储
+    ifind_stream.py         # iFinD Push quote/tick 缓存层
+    analysis/               # 本地 AI 模块化分析链
+      base.py               # AnalysisContext / AnalysisModule 协议
+      engine.py             # 构建上下文并运行分析模块
+      modules.py            # 默认模块注册
+      macd.py               # 主图 MACD / 秒级 MACD
+      dde.py                # DDE 与大单净量
+      wyckoff.py            # Wyckoff 事件、阶段、买卖信号
+      wave.py               # 后续波浪理论模块占位
+      composer.py           # 综合信号、K线形态、最终本地 AI 判断
+      registry.py           # 可扩展模块注册器
+      utils.py              # 指标、数值工具
+    providers/
+      common.py             # provider 公共工具、代码标准化、K线聚合
+      local_cache.py        # 本地历史兜底行情
+    research/
+      qlib_adapter.py       # optional Qlib offline research adapter and DuckDB baseline analytics
+  frontend/
+    src/
+      App.tsx               # React 主页面和布局
+      api.ts                # REST API client
+      wsTicks.ts            # WebSocket tick client + polling fallback
+      time.ts               # 市场时区解析和格式化
+      microstructure.ts     # 前端逐笔、盘口、冰山、资金流辅助计算
+      charts/
+        PixiKlineChart.tsx  # PixiJS K线、成交量、MA、MACD、十字光标、缩放平移
+        PixiOrderBookHeatmap.tsx
+      types.ts              # 前后端数据结构类型
+      styles.css            # 新前端样式
+  public/                   # 旧原生 JS 前端保留备查，不再作为主线
   scripts/
-    openai_probe.py         # OpenAI 最小连通性诊断脚本
-  README.md
-  requirements.txt
-  run_fastapi.ps1
-  docker-compose.storage.yml
-  server.js                 # 旧 Node 原型，当前不作为主入口
+    ifind_push_bridge.py    # iFinD HTTP quote 采样写入 Redis tick/quote
+    read_duckdb.py          # 读取 DuckDB 的诊断脚本
+    openai_probe.py         # OpenAI 连通性诊断
+  data/
+    l2llm.db                # SQLite 本地库，需忽略 Git
+    l2llm.duckdb            # DuckDB 本地库，需忽略 Git
 ```
 
 ## 当前核心功能
 
 | 功能 | 说明 | 主要位置 |
 |---|---|---|
-| A 股行情 | iFinD HTTP API 优先，失败后回退 AKShare/Eastmoney/Sina | `fetch_china_market`, `fetch_ifind_a_share_market`, `fetch_a_share_market` |
-| 美股/港股行情 | Moomoo OpenD 优先，失败后回退 Yahoo Finance，再回退 Twelve Data | `fetch_moomoo_market`, `fetch_yahoo_market`, `fetch_twelve_data_market` |
-| 实时 quote | `/api/realtime` 每秒轻量获取最新价，用于秒级 tick 图和秒级 MACD | `realtime_quote`, `fetchRealtimeTick` |
-| 主图 K线 | 支持 `1d/5d/1mo/3mo/6mo/ytd/1y/3y/5y/10y/all` 范围 | `market`, `range_window_ms` |
-| K线周期 | 支持 `1m/2m/5m/15m/30m/60m/1d/1wk/1mo/3mo/6mo` | `normalize_interval`, `resample_candles` |
-| 本地历史兜底 | 外部数据源不可用时读取本地 K线历史 | `fallback_to_local_market`, `local_cached_market_payload` |
-| 主图 MACD | 始终基于主图 candles，随 range/interval 变化 | `build_main_chart_macd_signal` |
-| 秒级 MACD | 始终基于独立当日实时 ticks，聚合 3 秒 bar，不受主图周期影响 | `build_realtime_bars`, `build_seconds_macd_signal`, `secondsMacdData` |
-| 秒级 MACD 图 | 前端每秒绘制 DIF、DEA、MACD 柱体和信号示意 | `drawSecondsMacdChart` |
-| DDE 资金流 | A 股使用 AKShare/Eastmoney，其他市场用盘口和成交额估算 | `a_share_fund_flow`, `estimate_dde_flow`, `build_dde_signal` |
-| 短线行为信号 | 主力吸筹、游资点火、诱多、封板概率、风险等级 | `build_market_signals` |
-| K线形态识别 | 趋势、十字星、锤头线、吞没、晨星/昏星、突破/破位等 | `detect_kline_patterns` |
-| 本地 AI 判断 | 本地规则即时生成方向、置信度、理由和风险 | `heuristic_analysis` |
-| 第三方 AI 复核 | OpenAI/Gemini 后台低频复核，不阻塞本地 AI | `ai_analysis`, `refresh_third_party_ai_cache` |
-| 第三方 AI 开关 | 前端“启动/关闭”单选；关闭时只读缓存，不再请求第三方 AI | `thirdPartyEnabled`, `enableThirdPartyAi`, `ai_analysis` |
-| Redis 缓存 | 高频行情、数据源响应、iFinD token、第三方 AI 结果等 TTL 缓存 | `cache_store.py`, `cache_get`, `cache_set` |
-| DuckDB 存储 | K线历史和 AI 判断历史的本地分析型存储 | `db.py` |
-| SQLite 存储 | 轻量持久化与本地兜底存储 | `db.py` |
-| 仓位管理 | 中国/美国/香港分市场管理持仓、收益率、交易止盈止损 | `build_portfolio_snapshot`, `add_portfolio_trade` |
-| 市场颜色 | 当前统一为上涨红色、下跌绿色 | `marketColors`, `styles.css` |
-
-## 缓存与存储机制
-
-### Redis / 内存缓存
-
-`cache_get()` 先读 Redis，Redis 未命中再读进程内缓存。`cache_set()` 同时写入进程内缓存和 Redis。Redis key 使用 `l2llm:` 前缀。
-
-典型 TTL：
-
-| 数据 | TTL |
-|---|---:|
-| `/api/realtime` 秒级 quote | 1 秒 |
-| Moomoo snapshot | 默认 5 秒，实时接口 1 秒 |
-| Moomoo 分钟 K线 | 8 到 20 秒 |
-| Moomoo 日/周/月 K线 | 60 到 180 秒 |
-| AKShare 分钟 K线 | 6 秒 |
-| iFinD access token | 1 小时 |
-| 第三方 AI 结果 | 默认 300 秒 |
-
-### SQLite + DuckDB
-
-`save_market_candles()` 保存 K线时会先去重，再写 DuckDB，随后写 SQLite。SQLite 对 `(market, symbol, interval, time)` 做唯一键冲突更新，避免重复 K线插入报错。查询历史时优先读 DuckDB，DuckDB 不可用或无数据时回退 SQLite。
-
-`save_ai_analysis()` 同时保存本地 AI 和第三方 AI 结果到 DuckDB 与 SQLite。查询时同样 DuckDB 优先。
-
-### `market_candles`
-
-| 字段 | 说明 |
-|---|---|
-| `market` | 市场：`cn/us/hk` |
-| `symbol` | 标准化股票代码 |
-| `interval` | K线周期 |
-| `time` | 毫秒时间戳 |
-| `open/high/low/close` | OHLC |
-| `volume` | 成交量 |
-| `amount` | 成交额 |
-| `provider` | 数据源 |
-| `created_at` | 写入时间 |
-
-### `ai_analysis_history`
-
-| 字段 | 说明 |
-|---|---|
-| `market` | 市场 |
-| `symbol` | 股票代码 |
-| `range_name` | 前端 range |
-| `interval` | 前端 interval |
-| `local_json` | 本地 AI 判断结果 |
-| `third_party_json` | 第三方 AI 复核结果 |
-| `created_at` | 写入时间 |
+| A 股行情 | iFinD HTTP API 优先，失败后回退 AKShare/Eastmoney/Sina，本地库兜底 | `fetch_china_market`, `fetch_ifind_a_share_market`, `fetch_a_share_market`, `fallback_to_local_market` |
+| 美股/港股行情 | Moomoo OpenD 优先，失败后 Yahoo，再失败 Twelve Data | `fetch_moomoo_market`, `fetch_yahoo_market`, `fetch_twelve_data_market` |
+| REST 行情 | `/api/market` 返回 quote、candles、orderBook、fundFlow 并保存 K线 | `market`, `schedule_market_candle_save` |
+| WebSocket ticks | `/ws/ticks` 推送实时 quote，并给 A 股补充 orderBook | `websocket_ticks`, `openTickStream` |
+| 本地历史 | 外部源不可用时读 DuckDB/SQLite 历史 K线 | `local_cached_market_payload`, `list_market_candles` |
+| React/PixiJS 主图 | K线、成交量、MA、MACD、十字光标、滚轮缩放、拖拽平移、实时价格线 | `PixiKlineChart` |
+| Level2 盘口 | 五档/十档盘口与盘口热力图 | `PixiOrderBookHeatmap`, `BookSide` |
+| 逐笔成交 | 根据 tick 增量估算主动买卖、识别大单 | `buildTradePrints` |
+| 冰山订单识别 | 前端根据盘口厚度和大单冲击识别隐藏补单特征 | `detectIceberg` |
+| 本地 AI 判断 | 即时生成方向、置信度、理由、风险和多模块信号 | `run_local_analysis`, `compose_analysis` |
+| K线识别 | 趋势、形态、支撑压力位置 | `detect_kline_patterns`, `KlineBlock` |
+| Wyckoff | SC/BC、AR、ST、Spring、Upthrust、SOS、LPS、LPSY、A-E 阶段和过滤 | `build_wyckoff_signal`, `WyckoffBlock` |
+| DDE 与大单净量 | A 股优先 Eastmoney 资金流，其他市场估算大单净量 | `build_dde_signal`, `calculate_large_order_net_flow`, `mainFlow` |
+| 第三方 Chart AI | 只分析主图 candles，缓存 key 含 range/interval | `compact_chart_payload`, `third_party_prompt(type=chart)` |
+| 第三方 Micro AI | 只分析 realtime ticks、orderBook、orderFlow，预测未来 30 秒机会 | `compact_micro_payload`, `estimate_order_flow`, `third_party_prompt(type=micro)` |
+| 第三方 AI 缓存 | Redis/内存缓存，后台刷新，failed/timeout 短 TTL 自动重试 | `ai_analysis_one`, `schedule_third_party_refresh` |
+| 仓位管理 | 中国/美国/香港分市场持仓、收益率、交易止盈止损 | `build_portfolio_snapshot`, `add_portfolio_trade` |
+| 本地存储 | K线历史与 AI 判断历史同时写 DuckDB + SQLite | `save_market_candles`, `save_ai_analysis` |
+| Research Lab / Qlib | Qlib 作为可选离线投研与模型工厂；无 Qlib 时基于 DuckDB 做因子、回测、训练摘要、预测分数、组合优化 | `backend/research/qlib_adapter.py`, `ResearchLab` |
 
 ## 后端函数清单
 
-### `backend/cache_store.py`
+### `backend/main.py`
 
-| 函数 | 用途 |
-|---|---|
-| `redis_enabled` | 判断是否启用 Redis |
-| `redis_client` | 创建 Redis 客户端，连接失败时记录错误 |
-| `redis_get` | 读取 Redis JSON 缓存 |
-| `redis_set` | 写入带 TTL 的 Redis JSON 缓存 |
-| `redis_status` | 返回 Redis 运行状态 |
+| 分组 | 函数 | 用途 |
+|---|---|---|
+| 启动/中间件 | `startup`, `log_request_timing`, `all_exception_handler`, `favicon` | 初始化数据库、记录请求耗时、统一异常和 favicon |
+| 缓存 | `cache_get`, `cache_set` | Redis + 进程内缓存读写 |
+| 仓位 | `load_portfolio`, `save_portfolio`, `normalize_portfolio_market`, `normalize_portfolio_symbol`, `fetch_portfolio_quote`, `build_portfolio_snapshot` | 本地仓位读写、分市场汇总、获取现价 |
+| HTTP 工具 | `http_json`, `http_text`, `http_json_params`, `run_blocking`, `run_blocking_timeout` | 异步 HTTP 与阻塞 SDK 包装 |
+| iFinD | `ifind_enabled`, `ifind_access_token`, `ifind_post`, `ifind_realtime_quote`, `ifind_candles`, `fetch_ifind_a_share_market` | iFinD token、实时行情和 K线 |
+| A 股 fallback | `ak_bid_ask`, `a_share_fund_flow`, `ak_minute_candles`, `eastmoney_candles`, `sina_candles`, `sina_quote`, `fetch_a_share_market`, `fetch_china_market` | AKShare/Eastmoney/Sina 行情链路 |
+| 实时合并 | `merge_realtime_daily_candle`, `merge_realtime_weekly_candle` | 把实时 quote 合并到日/周 K |
+| Moomoo | `moomoo_enabled`, `moomoo_symbol`, `moomoo_ktype`, `moomoo_date_window`, `fetch_moomoo_candles`, `fetch_moomoo_snapshot`, `fetch_moomoo_market` | Moomoo OpenD 美股/港股主数据源 |
+| Yahoo/Twelve | `fetch_yahoo_market`, `twelve_data_symbol`, `twelve_data_interval`, `fetch_twelve_data_market` | 美股/港股备用数据源 |
+| 第三方 AI | `ai_analysis`, `ai_analysis_one`, `third_party_cache_key`, `third_party_min_interval`, `third_party_cache_ttl`, `schedule_third_party_refresh`, `request_third_party_ai`, `refresh_third_party_ai_cache` | 第三方 AI 分模块缓存和后台刷新 |
+| AI Prompt/解析 | `compact_chart_payload`, `compact_micro_payload`, `estimate_order_flow`, `third_party_prompt`, `parse_ai_json`, `recover_partial_ai_json`, `third_party_unavailable` | 构造英文 prompt、解析/修复 JSON、不可用状态 |
+| OpenAI/Gemini | `openai_third_party_analysis`, `gemini_third_party_analysis` | 调用 OpenAI Responses API / Gemini generateContent |
+| API 路由 | `health`, `portfolio`, `add_portfolio_trade`, `market`, `realtime_quote`, `websocket_ticks`, `ifind_push_ticks`, `analyze`, `history_candles`, `history_analysis`, `research_*` | HTTP/WebSocket 对外接口 |
+
+### `backend/analysis/`
+
+| 文件 | 函数/类 | 用途 |
+|---|---|---|
+| `base.py` | `AnalysisContext`, `AnalysisModule` | 本地 AI 上下文与模块协议 |
+| `engine.py` | `build_context`, `run_local_analysis` | 组装上下文、执行模块、调用 composer |
+| `modules.py` | `MainChartMacdModule`, `SecondsMacdModule`, `DdeModule`, `WyckoffModule` | 默认分析模块适配器 |
+| `registry.py` | `AnalysisRegistry` | 可注册/替换模块的扩展入口 |
+| `utils.py` | `finite`, `clamp`, `numeric_series`, `compute_indicators` | 指标和数值工具 |
+| `macd.py` | `build_realtime_bars`, `build_seconds_macd_signal`, `build_main_chart_macd_signal` | 秒级/主图 MACD 计算 |
+| `dde.py` | `estimate_dde_flow`, `calculate_large_order_net_flow`, `build_dde_signal` | DDE 与大单净量 |
+| `wyckoff.py` | `insufficient_wyckoff`, `build_wyckoff_signal` | Wyckoff 事件、阶段、过滤、买卖信号 |
+| `composer.py` | `label_by_score`, `build_composite_signals`, `detect_kline_patterns`, `compose_analysis` | 综合信号、K线识别和最终本地判断 |
+| `wave.py` | `WaveModule` | 后续波浪理论模块扩展占位 |
+
+### `backend/providers/`
+
+| 文件 | 函数 | 用途 |
+|---|---|---|
+| `common.py` | `normalize_a_share_symbol`, `normalize_market_response_symbol`, `range_window_ms`, `normalize_interval`, `resample_candles`, `synthesize_order_book` | 数据源公共工具 |
+| `local_cache.py` | `local_cached_market_payload`, `fallback_to_local_market` | DuckDB/SQLite 本地历史兜底 |
+
+### `backend/research/`
+
+| 文件 | 函数 | 用途 |
+|---|---|---|
+| `qlib_adapter.py` | `qlib_status` | 检查 `pyqlib` 是否安装，返回 Qlib 可用状态 |
+| `qlib_adapter.py` | `factor_analysis` | 优先调用 Qlib Alpha158/Alpha360 计算因子 IC；provider 不完整时回退 DuckDB baseline |
+| `qlib_adapter.py` | `backtest` | 基于组合因子分数做离线 baseline 择时回测 |
+| `qlib_adapter.py` | `model_training` | 优先运行 Qlib `LGBModel + Recorder + SignalRecord` workflow，失败时回退本地 baseline |
+| `qlib_adapter.py` | `prediction_score` | 优先读取 Qlib `pred.pkl`/prediction artifact 输出预测分数，缺失时回退本地 baseline |
+| `qlib_adapter.py` | `portfolio_optimization` | 使用 Qlib prediction score + 20周期波动率 + long-only/maxWeight/minProbability 约束生成权重，剩余资金进入 CASH |
 
 ### `backend/db.py`
 
 | 函数/类 | 用途 |
 |---|---|
-| `Base` | SQLAlchemy declarative base |
-| `MarketCandle` | K线历史 ORM 模型 |
-| `AiAnalysisHistory` | AI 判断历史 ORM 模型 |
-| `init_db` | 初始化 SQLite、补列、修复历史时间戳、初始化 DuckDB |
-| `ensure_sqlite_columns` | 为旧 SQLite 表补齐新列 |
-| `duckdb_enabled` | 判断 DuckDB 是否启用 |
-| `duckdb_connect` | 创建 DuckDB 连接 |
-| `init_duckdb` | 创建 DuckDB 历史表 |
-| `repair_future_china_candles` | 修复早期 A 股时间戳偏移数据 |
-| `normalize_json` | 转换为可 JSON 存储结构 |
-| `save_market_candles` | 保存/更新 K线历史到 DuckDB 和 SQLite |
-| `save_market_candles_duckdb` | DuckDB K线 delete-then-insert 写入 |
-| `list_market_candles` | 查询 K线历史，DuckDB 优先 |
-| `list_market_candles_duckdb` | 查询 DuckDB K线历史 |
-| `save_ai_analysis` | 保存 AI 判断历史到 DuckDB 和 SQLite |
-| `save_ai_analysis_duckdb` | 写入 DuckDB AI 判断历史 |
-| `list_ai_analysis` | 查询 AI 判断历史，DuckDB 优先 |
-| `list_ai_analysis_duckdb` | 查询 DuckDB AI 判断历史 |
+| `MarketCandle`, `AiAnalysisHistory` | SQLite ORM 表模型 |
+| `init_db`, `ensure_sqlite_columns`, `init_duckdb` | 初始化/补列 SQLite 与 DuckDB |
+| `save_market_candles`, `save_market_candles_duckdb` | 保存 K线，去重并避免唯一键冲突 |
+| `list_market_candles`, `list_market_candles_duckdb` | 查询本地 K线历史，DuckDB 优先 |
+| `save_ai_analysis`, `save_ai_analysis_duckdb` | 保存本地 AI 与第三方 AI 判断历史 |
+| `list_ai_analysis`, `list_ai_analysis_duckdb` | 查询 AI 判断历史 |
 | `storage_status` | 返回 SQLite/DuckDB 状态 |
 
-### `backend/main.py` 通用工具
+### `backend/ifind_stream.py`
 
 | 函数 | 用途 |
 |---|---|
-| `startup` | FastAPI 启动时初始化数据库 |
-| `now_iso` | 当前 UTC ISO 时间 |
-| `cache_get` | Redis/内存缓存读取 |
-| `cache_set` | Redis/内存缓存写入 |
-| `finite` | 安全数值转换 |
-| `china_market_time_ms` | A 股时间转上海时区毫秒时间戳 |
-| `china_market_day_ms` | A 股日期转上海时区日线时间戳 |
-| `range_window_ms` | range 转毫秒窗口 |
-| `normalize_interval` | 周期别名标准化 |
-| `is_aggregated_interval` | 判断是否周/月/季/半年聚合周期 |
-| `resample_candles` | Pandas 聚合 K线 |
-| `http_json` | 带缓存的异步 JSON 请求 |
-| `http_text` | 带缓存的异步文本请求 |
-| `http_json_params` | 带 query params 的异步 JSON 请求 |
-| `run_blocking` | 在线程中运行阻塞函数 |
-| `run_blocking_timeout` | 阻塞函数限时运行 |
-| `df_records` | DataFrame 转 records |
-| `numeric_series` | 安全读取数值列 |
-| `clamp` | 数值范围限制 |
-| `label_by_score` | 分数转标签 |
-
-### 股票代码与仓位
-
-| 函数 | 用途 |
-|---|---|
-| `normalize_a_share_symbol` | 识别并标准化 A 股代码 |
-| `normalize_market_response_symbol` | 标准化返回/历史查询股票代码 |
-| `load_portfolio` | 读取本地仓位文件 |
-| `save_portfolio` | 保存本地仓位文件 |
-| `portfolio_symbol_key` | 仓位 symbol key |
-| `normalize_portfolio_market` | 标准化仓位市场 |
-| `normalize_portfolio_symbol` | 标准化仓位 symbol |
-| `fetch_portfolio_quote` | 获取仓位股票现价 |
-| `empty_portfolio_summary` | 空仓位汇总 |
-| `summarize_portfolio_rows` | 汇总持仓收益和交易数量 |
-| `build_portfolio_snapshot` | 生成仓位快照 |
-
-### iFinD 与 A 股数据
-
-| 函数 | 用途 |
-|---|---|
-| `ifind_enabled` | 判断 iFinD 是否启用 |
-| `ifind_a_share_code` | 转换为 iFinD A 股代码 |
-| `ifind_access_token` | 获取/缓存 iFinD access token |
-| `ifind_token_error` | 判断 iFinD token 错误 |
-| `ifind_post` | 调用 iFinD HTTP API |
-| `ifind_table_rows` | 提取 iFinD 表格 rows |
-| `ifind_first_row` | 提取 iFinD 第一行 |
-| `row_get` | 多字段名兼容读取 |
-| `ifind_range_dates` | range 转 iFinD 日期范围 |
-| `ifind_high_frequency_times` | 高频数据时间窗口 |
-| `ifind_history_interval` | 历史 K线周期映射 |
-| `ifind_minute_interval` | 分钟 K线周期映射 |
-| `ifind_realtime_quote` | iFinD 实时 quote |
-| `normalize_ifind_candles` | iFinD K线标准化 |
-| `ifind_candles` | iFinD K线获取 |
-| `fetch_ifind_a_share_market` | iFinD A 股行情聚合 |
-| `fetch_china_market` | A 股主入口，iFinD 优先，失败 fallback |
-| `ak_bid_ask` | AKShare 五档盘口 |
-| `a_share_fund_flow` | A 股资金流 |
-| `ak_minute_candles` | AKShare K线 |
-| `normalize_ak_candles` | AKShare K线标准化 |
-| `eastmoney_candles` | Eastmoney K线 |
-| `sina_candles` | Sina K线 |
-| `sina_quote` | Sina quote/盘口 |
-| `merge_realtime_daily_candle` | 实时报价合并日K |
-| `same_china_week` | 判断同一中国交易周 |
-| `merge_realtime_weekly_candle` | 实时报价合并周K |
-| `fetch_a_share_market` | AKShare/Eastmoney/Sina A 股 fallback 入口 |
-
-### 美股/港股数据
-
-| 函数 | 用途 |
-|---|---|
-| `fetch_yahoo_market` | Yahoo Finance fallback |
-| `twelve_data_api_key` | Twelve Data key 读取 |
-| `moomoo_enabled` | Moomoo OpenD 开关 |
-| `moomoo_host` | OpenD host |
-| `moomoo_port` | OpenD port |
-| `moomoo_symbol` | 股票代码映射为 Moomoo 代码 |
-| `moomoo_ktype` | interval 转 Moomoo KType |
-| `moomoo_date_window` | range 转 Moomoo 日期窗口 |
-| `parse_moomoo_time` | Moomoo 时间解析 |
-| `normalize_moomoo_frame` | Moomoo K线标准化 |
-| `moomoo_import` | 动态导入 moomoo SDK |
-| `moomoo_kline_ttl` | Moomoo K线 TTL |
-| `fetch_moomoo_candles_sync` | 同步获取 Moomoo K线 |
-| `fetch_moomoo_snapshot_sync` | 同步获取 Moomoo snapshot |
-| `fetch_moomoo_candles` | 异步缓存 Moomoo K线 |
-| `fetch_moomoo_snapshot` | 异步缓存 Moomoo snapshot |
-| `fetch_moomoo_market` | Moomoo 行情聚合 |
-| `twelve_data_symbol` | Twelve Data symbol 映射 |
-| `twelve_data_interval` | Twelve Data interval 映射 |
-| `twelve_data_output_size` | Twelve Data 输出长度 |
-| `parse_twelve_time` | Twelve Data 时间解析 |
-| `fetch_twelve_data_market` | Twelve Data fallback |
-| `synthesize_order_book` | 合成盘口 |
-
-### 分析与 AI
-
-| 函数 | 用途 |
-|---|---|
-| `compute_indicators` | MA、RSI、量能、支撑压力 |
-| `estimate_dde_flow` | 估算 DDE 资金流 |
-| `build_dde_signal` | 资金流评分和标签 |
-| `build_realtime_bars` | 实时 ticks 聚合为 3 秒 bar |
-| `build_seconds_macd_signal` | 独立秒级 MACD 信号 |
-| `build_main_chart_macd_signal` | 主图 candles MACD 信号 |
-| `build_market_signals` | 主力吸筹、游资点火、DDE、诱多、封板概率、风险等级 |
-| `detect_kline_patterns` | K线趋势和形态识别 |
-| `heuristic_analysis` | 本地 AI 判断入口 |
-| `ai_analysis_blocking_legacy` | 旧同步第三方 AI 流程，保留但不作为当前入口 |
-| `request_third_party_ai` | 有超时边界的第三方 AI 请求 |
-| `refresh_third_party_ai_cache` | 后台刷新第三方 AI 缓存 |
-| `ai_analysis` | 当前第三方 AI 入口：缓存优先、开关控制、后台低频请求 |
-| `third_party_unavailable` | 第三方不可用/关闭/pending/timeout 状态 |
-| `compact_payload` | 压缩第三方 AI 上下文 |
-| `openai_analysis` | OpenAI Responses API 复核 |
-| `gemini_analysis` | Gemini generateContent 复核 |
-
-### API 路由
-
-| 路由函数 | HTTP | 路径 | 用途 |
-|---|---|---|---|
-| `health` | GET | `/api/health` | 健康检查、缓存、存储和 AI 配置状态 |
-| `portfolio` | GET | `/api/portfolio` | 仓位快照 |
-| `add_portfolio_trade` | POST | `/api/portfolio/trades` | 新增交易 |
-| `market` | GET | `/api/market` | 行情、K线、盘口、资金流，并保存 K线历史 |
-| `realtime_quote` | GET | `/api/realtime` | 秒级轻量 quote |
-| `analyze` | POST | `/api/analyze` | 本地 AI + 第三方 AI 复核，并保存历史 |
-| `history_candles` | GET | `/api/history/candles` | 查询本地 K线历史 |
-| `history_analysis` | GET | `/api/history/analysis` | 查询 AI 判断历史 |
-| `all_exception_handler` | exception | 全局 | 统一错误返回 |
+| `set_ifind_push_quote`, `get_ifind_push_quote` | 写入/读取 iFinD Push quote 快照 |
+| `append_ifind_push_tick`, `get_ifind_push_ticks` | 写入/读取 iFinD tick 列表 |
+| `pushed_quote_to_ifind_shape` | 将 push 快照转换为 iFinD quote shape |
 
 ## 前端函数清单
 
-| 函数 | 用途 |
+### `frontend/src/App.tsx`
+
+| 函数/组件 | 用途 |
 |---|---|
-| `money` | 价格/金额格式化 |
-| `compact` | 成交量压缩格式化 |
-| `pct` | 百分比格式化 |
-| `signedMoney` | 带正负号金额格式化 |
-| `formatAxisTime` | K线横轴时间格式化 |
-| `setPortfolioExpanded` | 折叠/展开仓位面板 |
-| `setStatus` | 状态徽章 |
-| `isChinaMarket` | 判断 A 股市场 |
-| `marketColors` | 涨跌颜色，当前红涨绿跌 |
-| `updateQuote` | 渲染顶部报价 |
-| `chartWindowSize` | 主图显示窗口长度 |
-| `drawChart` | Canvas 主图 K线、均线、成交量、横轴 |
-| `drawAverage` | 主图均线 |
-| `todayKey` | 当日 tick 日期 key |
-| `resetRealtime` | 切换 symbol 时清空实时 ticks |
-| `buildRealtimeBars` | 前端实时 ticks 聚合为 3 秒 bar |
-| `ema` | 前端 EMA |
-| `secondsMacdData` | 前端秒级 MACD 计算 |
-| `drawSecondsMacdChart` | 绘制秒级 MACD 图 |
-| `drawSecondChart` | 绘制秒级价格线 |
-| `fetchRealtimeTick` | 每秒请求 `/api/realtime` |
-| `renderBook` | 渲染盘口 |
-| `renderList` | 渲染理由/风险列表 |
-| `toneClass` | 收益颜色 |
-| `renderPortfolio` | 渲染仓位 |
-| `fetchPortfolio` | 请求仓位快照 |
-| `addTrade` | 保存交易 |
-| `signalText` | 信号文本 |
-| `thirdPartyEnabled` | 读取第三方 AI 启动/关闭单选状态 |
-| `decisionTone` | AI 方向颜色 |
-| `renderAnalysis` | 渲染本地 AI 和第三方 AI |
-| `fetchAnalysis` | POST `/api/analyze` |
-| `analysisRequestKey` | AI 请求去重 key |
-| `refreshAnalysis` | 独立刷新 AI，不被行情刷新 abort |
-| `refresh` | 主行情刷新 |
-| `schedule` | 主图 15 秒、实时 quote 1 秒定时 |
+| `App` | 页面主容器：切换 Live Market / Research Lab；Live 页面加载行情、分析、WebSocket ticks |
+| `ResearchLab` | 离线投研页面：Factor Analysis、Backtest、Model Training、Prediction Score、Portfolio Optimization |
+| `ResearchStatusCard`, `ResearchAction`, `ResearchResultPanel` | Research Lab 状态、执行按钮和结果展示 |
+| `fmt`, `pct`, `compact` | 数值/百分比格式化 |
+| `directionClass`, `signalTone`, `signalText` | AI 方向和信号颜色/文案 |
+| `LocalMetricsGrid`, `MetricTile` | 本地 AI 指标网格 |
+| `LocalSignalsGrid`, `SignalCard` | 主力吸筹、游资点火、MACD、DDE、诱多、封板、风险等信号卡 |
+| `KlineBlock`, `PatternRow` | K线趋势、形态、支撑压力展示 |
+| `WyckoffBlock` | Wyckoff 阶段、bias、events、filters 展示 |
+| `BookSide` | 盘口买卖档位 |
+| `List` | 通用列表 |
 
-## 2026-06-11 第三方 AI 双模块更新
+### `frontend/src/charts/PixiKlineChart.tsx`
 
-第三方 AI 已从单一复核模块拆分为两个独立分析模块：
+| 函数/组件 | 用途 |
+|---|---|
+| `PixiKlineChart` | PixiJS 主图容器，负责初始化、resize、滚轮缩放、拖拽平移、十字光标 |
+| `normalizeCandles`, `toMs`, `formatDate` | K线时间标准化和格式化 |
+| `movingAverage`, `ema`, `macd` | MA 与 MACD 指标 |
+| `drawChart` | 绘制价格区、成交量区、MACD 区、价格线、十字光标 |
+| `drawCandles`, `drawMovingAverage`, `drawVolume`, `drawMacd` | 分层绘图 |
+| `drawAxisLabels`, `drawPriceGrid`, `drawCrosshair` | 坐标轴、网格、鼠标提示 |
 
-| 模块 | 输入 | 缓存 key 维度 | 是否随 K线 range/interval 切换刷新 | 输出重点 |
+### `frontend/src/charts/PixiOrderBookHeatmap.tsx`
+
+| 函数/组件 | 用途 |
+|---|---|
+| `PixiOrderBookHeatmap` | 初始化盘口热力图画布 |
+| `draw` | 按档位量能绘制 bid/ask 热力条 |
+
+### 其他前端模块
+
+| 文件 | 函数 | 用途 |
+|---|---|---|
+| `api.ts` | `fetchMarket`, `analyzeMarket`, `fetchRealtime` | REST API client |
+| `wsTicks.ts` | `openTickStream`, `normalizeTick`, `wsUrl` | WebSocket tick client 和 polling fallback |
+| `time.ts` | `inferMarketTimeZone`, `parseMarketTime`, `formatMarketTime` | 市场时区处理，避免使用 PC 本地时间推断交易日 |
+| `microstructure.ts` | `buildTradePrints`, `detectIceberg`, `mainFlow`, `bookImbalance`, `normalizeBook`, `levelVolume` | 逐笔、大单、冰山、盘口失衡、主力资金流辅助计算 |
+| `types.ts` | `MarketPayload`, `RealtimeTick`, `LocalAnalysis`, `LocalSignals`, `KlineAnalysis` 等 | 前端类型定义 |
+
+## API 路由
+
+| HTTP/WS | 路径 | 用途 |
+|---|---|---|
+| GET | `/api/health` | 健康检查、缓存、存储、AI 和数据源配置状态 |
+| GET | `/api/market` | 获取 quote、candles、orderBook、fundFlow |
+| GET | `/api/realtime` | 轻量实时 quote |
+| WS | `/ws/ticks` | 实时 tick 推送，前端失败时回退 `/api/realtime` polling |
+| POST | `/api/analyze` | 本地 AI + 第三方 Chart/Micro AI |
+| GET | `/api/history/candles` | 查询本地 K线历史 |
+| GET | `/api/history/analysis` | 查询 AI 判断历史 |
+| GET | `/api/portfolio` | 仓位快照 |
+| POST | `/api/portfolio/trades` | 新增交易 |
+| GET | `/api/ifind/push/ticks` | 查看 iFinD push tick 缓存 |
+
+## 缓存与存储机制
+
+`cache_get()` 先读 Redis，Redis 未命中再读进程内缓存；`cache_set()` 同时写入内存和 Redis。Redis key 使用 `l2llm:` 前缀。
+
+| 数据 | 典型 TTL |
+|---|---:|
+| `/api/realtime` quote | 1 秒 |
+| iFinD realtime quote | 环境变量控制，默认短 TTL |
+| Moomoo snapshot | 1-5 秒 |
+| Moomoo 分钟 K线 | 8-20 秒 |
+| Moomoo 日/周/月 K线 | 60-180 秒 |
+| AKShare 分钟 K线 | 6 秒 |
+| iFinD access token | 约 1 小时 |
+| 第三方 AI Chart | 冷却/TTL 分离，默认低频 |
+| 第三方 AI Micro | 按 symbol 缓存，独立于主图 interval |
+
+K线历史和 AI 判断历史同时写入 DuckDB 与 SQLite。查询时 DuckDB 优先，DuckDB 不可用或无结果时回退 SQLite。
+
+## 第三方 AI 双模块
+
+| 模块 | 输入 | 缓存 key | 切换主图周期是否刷新 | 输出 |
 |---|---|---|---|---|
-| `thirdParty.chart` | 主图 `candles`、`quote`、当前 `range/interval` | `provider + symbol + range + interval` | 是 | 主图 K线趋势、支撑压力、量价结构、主图交易建议 |
-| `thirdParty.micro` | 独立实时 `realtimeTicks`、`orderBook`、委托流衍生特征 | `provider + symbol` | 否 | 冰山订单、机构微观行为、盘口失衡、未来 30 秒机会 |
+| `thirdParty.chart` | `candles`, `quote`, `range`, `interval` | `provider + symbol + range + interval` | 是 | 主图趋势、量价、支撑压力、交易建议 |
+| `thirdParty.micro` | `realtimeTicks`, `orderBook`, `orderFlow` | `provider + symbol` | 否 | 冰山订单、机构行为、盘口失衡、未来 30 秒机会 |
 
-当前第三方 AI Redis key 版本为 `v9`：
-
-```text
-chart: l2llm:ai:third_party:v9:chart:{provider}:{symbol}:{range}:{interval}
-micro: l2llm:ai:third_party:v9:micro:{provider}:{symbol}
-```
-
-微观结构分析不再把主图 K线周期作为请求身份的一部分。切换 `1Y/1d`、`1D/1m`、`10Y/1wk` 等主图周期时，只会改变 `chart` 的缓存和刷新；`micro` 继续复用同一股票的实时盘口/委托流分析结果。
-
-### 第三方 AI 双模块数据流
-
-```mermaid
-flowchart TD
-  UI["Frontend AI Panel"] --> Analyze["POST /api/analyze"]
-  Analyze --> Local["run_local_analysis()"]
-  Analyze --> ThirdParty["ai_analysis()"]
-
-  ThirdParty --> ChartOne["ai_analysis_one(type=chart)"]
-  ThirdParty --> MicroOne["ai_analysis_one(type=micro)"]
-
-  ChartOne --> ChartKey["v9 chart key: provider + symbol + range + interval"]
-  MicroOne --> MicroKey["v9 micro key: provider + symbol"]
-
-  ChartKey --> ChartCache{"Redis/Memory hit?"}
-  MicroKey --> MicroCache{"Redis/Memory hit?"}
-
-  ChartCache -->|yes| ChartResult["thirdParty.chart cached"]
-  MicroCache -->|yes| MicroResult["thirdParty.micro cached"]
-
-  ChartCache -->|no| ChartPending["chart pending"]
-  MicroCache -->|no| MicroPending["micro pending"]
-
-  ChartPending --> ChartBg["background OpenAI/Gemini chart request"]
-  MicroPending --> MicroBg["background OpenAI/Gemini micro request"]
-
-  ChartBg --> ChartPayload["compact_chart_payload(): candles + quote + range/interval"]
-  MicroBg --> MicroPayload["compact_micro_payload(): ticks + orderBook + orderFlow"]
-
-  ChartPayload --> Provider["OpenAI Responses / Gemini generateContent"]
-  MicroPayload --> Provider
-
-  Provider --> Parse["parse_ai_json() / recover_partial_ai_json()"]
-  Parse --> Store["cache_set(): Redis + process memory"]
-  Store --> Response["/api/analyze returns local + thirdParty.chart + thirdParty.micro"]
-  Response --> UI
-```
-
-### 前端第三方 AI 渲染结构
-
-```mermaid
-classDiagram
-  class ThirdPartyPanel {
-    +thirdPartyEnabled()
-    +renderAnalysis()
-    +renderThirdPartyBlock()
-    +scheduleThirdPartyRetry()
-  }
-
-  class ChartAIBlock {
-    +thirdPartyChartSymbol
-    +thirdPartyChartEngine
-    +thirdPartyChartDirection
-    +thirdPartyChartConfidence
-    +thirdPartyChartSummary
-    +thirdPartyChartReasons
-    +thirdPartyChartRisks
-  }
-
-  class MicroAIBlock {
-    +thirdPartyMicroSymbol
-    +thirdPartyMicroEngine
-    +thirdPartyMicroDirection
-    +thirdPartyMicroAction
-    +thirdPartyMicroSignal
-    +thirdPartyMicroOpportunity
-    +thirdPartyMicroIceberg
-    +thirdPartyMicroInstitution
-    +thirdPartyMicroTrigger
-    +thirdPartyMicroSummary
-    +thirdPartyMicroReasons
-    +thirdPartyMicroRisks
-  }
-
-  class ThirdPartyStateKeys {
-    +analysisRequestKey(): chart follows range/interval
-    +microAnalysisRequestKey(): micro follows symbol only
-    +thirdPartyRetryKey(): chart key + micro key
-  }
-
-  ThirdPartyPanel --> ChartAIBlock
-  ThirdPartyPanel --> MicroAIBlock
-  ThirdPartyPanel --> ThirdPartyStateKeys
-```
-
-### 微观结构 JSON 输出 Schema
-
-`thirdParty.micro` 要求第三方 AI 返回“简洁但完整”的 JSON：
-
-```json
-{
-  "direction": "偏多/偏空/震荡",
-  "confidence": 0,
-  "summary": "不超过60字",
-  "reasons": ["最多3条"],
-  "risks": ["最多3条"],
-  "action": "BUY/WAIT/SELL/AVOID",
-  "score": 0,
-  "signalLabel": "短标签",
-  "signalReasons": ["最多3条"],
-  "icebergOrder": {
-    "detected": false,
-    "side": "bid/ask/none",
-    "confidence": 0,
-    "evidence": "简短证据"
-  },
-  "institutionalBehavior": {
-    "classification": "机构行为分类",
-    "confidence": 0,
-    "evidence": "简短证据"
-  },
-  "opportunity30s": {
-    "direction": "偏多/偏空/震荡",
-    "probability": 0,
-    "entryTrigger": "入场触发",
-    "invalidation": "失效条件"
-  }
-}
-```
-
-### 第三方 AI 缓存与重试
-
-| 项 | 默认值 | 环境变量 |
-|---|---:|---|
-| chart 请求冷却 | 600 秒（启动脚本） | `THIRD_PARTY_CHART_MIN_INTERVAL` |
-| micro 请求冷却 | 30 秒（启动脚本） | `THIRD_PARTY_MICRO_MIN_INTERVAL` |
-| chart 成功结果展示 TTL | 1800 秒 | `THIRD_PARTY_CHART_CACHE_TTL` |
-| micro 成功结果展示 TTL | 1200 秒（启动脚本） | `THIRD_PARTY_MICRO_CACHE_TTL` |
-| failed/timeout 展示 TTL | 15 秒 | `THIRD_PARTY_ERROR_CACHE_TTL` |
-| failed/timeout 后台重试冷却 | 15 秒 | `THIRD_PARTY_ERROR_RETRY_INTERVAL` |
+当前 prompt 已切换为英文输出，`direction` 使用 `bullish / bearish / neutral`，`action` 使用 `BUY / WAIT / SELL / AVOID`。
 
 ## 数据流 UML
 
 ```mermaid
 flowchart TD
-  UI["Frontend UI"] --> MarketReq["GET /api/market"]
-  UI --> RealtimeReq["GET /api/realtime every 1s"]
+  UI["React + PixiJS Frontend"] --> MarketReq["GET /api/market"]
   UI --> AnalyzeReq["POST /api/analyze"]
+  UI --> WsReq["WS /ws/ticks"]
 
   MarketReq --> MarketAPI["market()"]
-  MarketAPI --> CN{"A股?"}
-  CN -->|是| IFIND["iFinD HTTP API"]
-  CN -->|失败| CNFallback["AKShare / Eastmoney / Sina"]
-  CN -->|否| Moomoo["Moomoo OpenD"]
-  Moomoo -->|失败| Yahoo["Yahoo Finance"]
-  Yahoo -->|失败| Twelve["Twelve Data"]
+  MarketAPI --> CN{"A-share?"}
+  CN -->|yes| IFIND["iFinD HTTP"]
+  IFIND -->|fail| CNFallback["AKShare / Eastmoney / Sina"]
+  CN -->|no| Moomoo["Moomoo OpenD"]
+  Moomoo -->|fail| Yahoo["Yahoo Finance"]
+  Yahoo -->|fail| Twelve["Twelve Data"]
+  CNFallback -->|fail| LocalCache["DuckDB/SQLite local fallback"]
 
-  IFIND --> Normalize["标准化 quote / candles / orderBook / fundFlow"]
+  IFIND --> Normalize["normalize quote / candles / book / flow"]
   CNFallback --> Normalize
   Moomoo --> Normalize
   Yahoo --> Normalize
   Twelve --> Normalize
+  LocalCache --> Normalize
 
   Normalize --> SaveCandles["save_market_candles()"]
   SaveCandles --> DuckDB["DuckDB market_candles"]
   SaveCandles --> SQLite["SQLite market_candles"]
-  Normalize --> MarketResp["返回主图行情"]
+  Normalize --> UI
 
-  RealtimeReq --> RealtimeAPI["realtime_quote()"]
-  RealtimeAPI --> TickBuffer["state.realtimeTicks"]
-  TickBuffer --> SecondLine["秒级价格线"]
-  TickBuffer --> SecondsMACD["前端秒级 MACD 图"]
-  TickBuffer --> AnalyzeReq
+  WsReq --> WsAPI["websocket_ticks()"]
+  WsAPI --> Realtime["realtime_quote()"]
+  Realtime --> TickState["frontend ticks buffer"]
+  TickState --> Pixi["Pixi price line / tape / microstructure"]
+  TickState --> AnalyzeReq
 
-  AnalyzeReq --> LocalAI["heuristic_analysis()"]
-  LocalAI --> MainMACD["主图 MACD: mainCandles"]
-  LocalAI --> ServerSecondsMACD["后端秒级 MACD: realtimeTicks"]
-  AnalyzeReq --> Switch{"第三方AI启动?"}
-  Switch -->|关闭| ReadAI["只读第三方缓存"]
-  Switch -->|启动| CacheAI{"缓存命中?"}
-  CacheAI -->|是| ReadAI
-  CacheAI -->|否| Pending["立即返回 pending"]
-  Pending --> BgAI["后台 OpenAI/Gemini 低频请求"]
-  BgAI --> AICache["Redis/Memory third_party cache"]
+  AnalyzeReq --> LocalAI["run_local_analysis()"]
+  LocalAI --> Modules["MACD + DDE + Wyckoff + K-line composer"]
+  AnalyzeReq --> ThirdParty["ai_analysis(): chart + micro"]
+  ThirdParty --> Cache{"Redis/Memory hit?"}
+  Cache -->|hit| ThirdPartyResult["cached thirdParty result"]
+  Cache -->|miss| Pending["pending response + background refresh"]
+  Pending --> Provider["OpenAI / Gemini"]
+  Provider --> Parse["parse_ai_json()"]
+  Parse --> StoreAI["cache_set()"]
 
   LocalAI --> SaveAI["save_ai_analysis()"]
-  ReadAI --> SaveAI
+  ThirdPartyResult --> SaveAI
   Pending --> SaveAI
   SaveAI --> DuckAI["DuckDB ai_analysis_history"]
   SaveAI --> SqlAI["SQLite ai_analysis_history"]
-  SaveAI --> AIResp["返回 AI 面板"]
+  SaveAI --> UI
 ```
 
 ## 后端 UML 类图
@@ -535,18 +303,16 @@ flowchart TD
 ```mermaid
 classDiagram
   class FastAPIApp {
-    +startup()
-    +health()
-    +market(symbol, range, interval)
-    +realtime_quote(symbol)
-    +analyze(request)
-    +portfolio(market)
-    +add_portfolio_trade(payload)
-    +history_candles(market, symbol, interval, limit)
-    +history_analysis(market, symbol, limit)
+    +market()
+    +realtime_quote()
+    +websocket_ticks()
+    +analyze()
+    +portfolio()
+    +history_candles()
+    +history_analysis()
   }
 
-  class MarketData {
+  class ProviderLayer {
     +fetch_china_market()
     +fetch_ifind_a_share_market()
     +fetch_a_share_market()
@@ -554,49 +320,40 @@ classDiagram
     +fetch_yahoo_market()
     +fetch_twelve_data_market()
     +fallback_to_local_market()
-    +local_cached_market_payload()
   }
 
-  class RealtimeData {
-    +ifind_realtime_quote()
-    +fetch_moomoo_snapshot()
-    +sina_quote()
-    +realtime_quote()
+  class LocalAnalysisEngine {
+    +build_context()
+    +run_local_analysis()
+    +AnalysisRegistry
+    +AnalysisModule
   }
 
-  class Analysis {
-    +compute_indicators()
-    +build_realtime_bars()
-    +build_seconds_macd_signal()
-    +build_main_chart_macd_signal()
-    +build_dde_signal()
-    +build_market_signals()
+  class AnalysisModules {
+    +MainChartMacdModule
+    +SecondsMacdModule
+    +DdeModule
+    +WyckoffModule
+    +WaveModule
+  }
+
+  class Composer {
+    +build_composite_signals()
     +detect_kline_patterns()
-    +heuristic_analysis()
+    +compose_analysis()
   }
 
   class ThirdPartyAI {
     +ai_analysis()
-    +ai_analysis_one(type)
-    +third_party_cache_key()
-    +third_party_min_interval()
-    +third_party_cache_ttl()
-    +schedule_third_party_refresh()
-    +request_third_party_ai()
-    +refresh_third_party_ai_cache()
+    +ai_analysis_one()
     +compact_chart_payload()
     +compact_micro_payload()
-    +estimate_order_flow()
     +third_party_prompt()
     +openai_third_party_analysis()
     +gemini_third_party_analysis()
-    +parse_ai_json()
-    +recover_partial_ai_json()
-    +third_party_unavailable()
   }
 
-  class Database {
-    +init_db()
+  class Storage {
     +save_market_candles()
     +list_market_candles()
     +save_ai_analysis()
@@ -604,132 +361,91 @@ classDiagram
     +storage_status()
   }
 
-  class CacheStore {
+  class Cache {
     +cache_get()
     +cache_set()
     +redis_get()
     +redis_set()
-    +redis_status()
   }
 
-  class Portfolio {
-    +load_portfolio()
-    +save_portfolio()
-    +fetch_portfolio_quote()
-    +build_portfolio_snapshot()
-  }
-
-  class MarketCandle {
-    +market
-    +symbol
-    +interval
-    +time
-    +open
-    +high
-    +low
-    +close
-    +volume
-    +amount
-    +provider
-  }
-
-  class AiAnalysisHistory {
-    +market
-    +symbol
-    +range_name
-    +interval
-    +local_json
-    +third_party_json
-    +created_at
-  }
-
-  FastAPIApp --> MarketData
-  FastAPIApp --> RealtimeData
-  FastAPIApp --> Analysis
+  FastAPIApp --> ProviderLayer
+  FastAPIApp --> LocalAnalysisEngine
   FastAPIApp --> ThirdPartyAI
-  FastAPIApp --> Database
-  FastAPIApp --> CacheStore
-  FastAPIApp --> Portfolio
-  Database --> MarketCandle
-  Database --> AiAnalysisHistory
+  FastAPIApp --> Storage
+  FastAPIApp --> Cache
+  LocalAnalysisEngine --> AnalysisModules
+  AnalysisModules --> Composer
+  ProviderLayer --> Storage
+  ThirdPartyAI --> Cache
+  ThirdPartyAI --> Storage
 ```
 
 ## 前端 UML 类图
 
 ```mermaid
 classDiagram
-  class FrontendState {
+  class App {
     +market
-    +realtimeTicks
-    +analysisInFlight
-    +analysisKey
-    +thirdPartyRetryKey
-    +thirdPartyRetryCount
-    +portfolioExpanded
+    +analysis
+    +latestTick
+    +ticks
+    +load()
+    +openTickStream()
   }
 
-  class Charts {
+  class ApiClient {
+    +fetchMarket()
+    +analyzeMarket()
+    +fetchRealtime()
+  }
+
+  class TickStream {
+    +openTickStream()
+    +normalizeTick()
+    +pollingFallback()
+  }
+
+  class PixiKlineChart {
     +drawChart()
-    +drawSecondChart()
-    +drawSecondsMacdChart()
-    +drawAverage()
+    +drawCandles()
+    +drawMovingAverage()
+    +drawVolume()
+    +drawMacd()
+    +drawCrosshair()
   }
 
-  class RealtimeMACD {
-    +buildRealtimeBars()
-    +ema()
-    +secondsMacdData()
+  class Microstructure {
+    +buildTradePrints()
+    +detectIceberg()
+    +mainFlow()
+    +bookImbalance()
   }
 
-  class Rendering {
-    +updateQuote()
-    +renderBook()
-    +renderAnalysis()
-    +renderThirdPartyBlock()
-    +providerLabel()
-    +currentSymbolLabel()
-    +microActionText()
-    +microSignalText()
-    +microOpportunityText()
-    +microIcebergText()
-    +microInstitutionText()
-    +microTriggerText()
-    +renderPortfolio()
-    +renderList()
+  class LocalAIPanel {
+    +LocalMetricsGrid()
+    +LocalSignalsGrid()
+    +KlineBlock()
+    +WyckoffBlock()
   }
 
-  class APIClient {
-    +fetchRealtimeTick()
-    +fetchAnalysis()
-    +fetchPortfolio()
-    +addTrade()
-    +refresh()
-    +refreshAnalysis()
+  class OrderBookPanel {
+    +BookSide()
+    +PixiOrderBookHeatmap()
   }
 
-  class Controls {
-    +thirdPartyEnabled()
-    +analysisRequestKey()
-    +microAnalysisRequestKey()
-    +thirdPartyRetryKey()
-    +scheduleThirdPartyRetry()
-    +resetThirdPartyRetry()
-    +setPortfolioExpanded()
-    +schedule()
-  }
-
-  FrontendState --> Charts
-  FrontendState --> Rendering
-  FrontendState --> APIClient
-  Charts --> RealtimeMACD
-  Controls --> APIClient
+  App --> ApiClient
+  App --> TickStream
+  App --> PixiKlineChart
+  App --> LocalAIPanel
+  App --> OrderBookPanel
+  App --> Microstructure
 ```
 
 ## API 时序图
 
 ```mermaid
 sequenceDiagram
-  participant UI as Frontend
+  participant UI as React Frontend
   participant API as FastAPI
   participant SRC as Data Providers
   participant Cache as Redis/Memory
@@ -737,110 +453,201 @@ sequenceDiagram
   participant AI as OpenAI/Gemini
 
   UI->>API: GET /api/market
-  API->>SRC: iFinD/Moomoo/Yahoo/Twelve
+  API->>SRC: iFinD/Moomoo/Yahoo/Twelve/fallback
   SRC-->>API: quote + candles + orderBook + fundFlow
   API->>DB: save_market_candles()
-  API-->>UI: market payload
+  API-->>UI: MarketPayload
+  UI->>UI: PixiKlineChart render
 
-  loop Every 1 second
-    UI->>API: GET /api/realtime
-    API->>Cache: quote cache
-    API-->>UI: latest tick
-    UI->>UI: drawSecondChart() + drawSecondsMacdChart()
+  UI->>API: WS /ws/ticks
+  loop 0.5-10s interval
+    API->>API: realtime_quote()
+    API-->>UI: RealtimeTick
+    UI->>UI: update latest price, tape, heatmap, iceberg
   end
 
-  UI->>API: POST /api/analyze(enableThirdPartyAi)
+  UI->>API: POST /api/analyze
   API->>API: run_local_analysis()
-  alt Third-party disabled
-    API->>Cache: read chart/micro cache only
-  else Third-party enabled and cache hit
-    API->>Cache: read chart cache and micro cache
-  else Third-party enabled and cache miss
-    API-->>UI: local AI + thirdParty.chart/micro pending
-    par Chart analysis
-      API-)AI: background chart request(candles + range/interval)
-      AI-->>API: chart ok / failed / timeout
-      API->>Cache: cache v9 chart provider+symbol+range+interval
-    and Microstructure analysis
-      API-)AI: background micro request(ticks + orderBook + orderFlow)
-      AI-->>API: micro ok / failed / timeout
-      API->>Cache: cache v9 micro provider+symbol
-    end
+  par thirdParty.chart
+    API->>Cache: chart key provider+symbol+range+interval
+    Cache-->>API: cached or miss
+    API-)AI: background chart request if miss
+  and thirdParty.micro
+    API->>Cache: micro key provider+symbol
+    Cache-->>API: cached or miss
+    API-)AI: background micro request if miss
   end
   API->>DB: save_ai_analysis()
-  API-->>UI: local + thirdParty.chart + thirdParty.micro
+  API-->>UI: local + thirdParty
+  UI->>UI: Local AI under main chart, realtime panels on right
 ```
 
-## 第三方 AI 开关流程
+## 扩展新分析模块的方式
 
-```mermaid
-flowchart TD
-  Toggle["前端单选: 启动 / 关闭"] --> Body["POST /api/analyze enableThirdPartyAi"]
-  Body --> Enabled{"enableThirdPartyAi?"}
-  Enabled -->|false| CacheOnly["只读第三方缓存"]
-  CacheOnly --> Hit{"有缓存?"}
-  Hit -->|是| ShowCache["显示缓存结果"]
-  Hit -->|否| Empty["第三方区域为空"]
-  Enabled -->|true| CheckCache["读取缓存"]
-  CheckCache --> Cached{"命中?"}
-  Cached -->|是| ShowCache
-  Cached -->|否| Pending["返回 pending + 本地AI"]
-  Pending --> Background["后台请求 OpenAI/Gemini"]
-  Background --> Store["写入 Redis/内存缓存"]
-```
+以后增加波浪理论、筹码分布、量化回测信号等模块时，推荐按以下路径：
 
-### 当前版第三方 AI 开关流程
+1. 在 `backend/analysis/` 新增独立模块文件，实现纯函数算法。
+2. 在 `modules.py` 中新增 `AnalysisModule` 适配器。
+3. 在 `DEFAULT_ANALYSIS_MODULES` 或 `AnalysisRegistry` 中注册。
+4. 在 `composer.py` 中决定该模块如何影响最终方向、理由、风险。
+5. 在 `frontend/src/types.ts` 增加对应类型，在 `App.tsx` 新增展示块。
 
-```mermaid
-flowchart TD
-  Toggle["Frontend radio: on/off"] --> Body["POST /api/analyze enableThirdPartyAi"]
-  Body --> Enabled{"enableThirdPartyAi?"}
-  Enabled -->|false| CacheOnly["read chart/micro cache only"]
-  Enabled -->|true| Split["split into chart + micro"]
+这样可以避免继续膨胀 `backend/main.py`，也方便后续加入仓位管理、交易执行、回测和策略编排。
 
-  Split --> Chart["chart: provider + symbol + range + interval"]
-  Split --> Micro["micro: provider + symbol"]
+## Research Lab Addendum
 
-  Chart --> ChartHit{"chart cache hit?"}
-  Micro --> MicroHit{"micro cache hit?"}
+Research Lab keeps Qlib as an optional offline research and model-factory layer. It does not run in the realtime quote, WebSocket, seconds MACD, or third-party AI path.
 
-  ChartHit -->|yes| ShowChart["show thirdParty.chart cached"]
-  ChartHit -->|no| ChartPending["show chart pending"]
-  ChartPending --> ChartBg["background chart OpenAI/Gemini"]
-  ChartBg --> StoreChart["cache chart result"]
-
-  MicroHit -->|yes| ShowMicro["show thirdParty.micro cached"]
-  MicroHit -->|no| MicroPending["show micro pending"]
-  MicroPending --> MicroBg["background micro OpenAI/Gemini"]
-  MicroBg --> StoreMicro["cache micro result"]
-
-  CacheOnly --> ReadBoth["read existing chart/micro cache"]
-  ReadBoth --> ShowCache["show cache if present, otherwise empty"]
-```
-
-## iFinD Push Snapshot Flow
-
-当前已落地 iFinD 推送缓存消费层。正式推送 SDK 接入前，可使用 `scripts/ifind_push_bridge.py` 将 iFinD HTTP 实时报价按同一格式写入 Redis，后端读取逻辑保持不变。
+| HTTP | Path | Purpose |
+|---|---|---|
+| GET | `/api/research/qlib/status` | Qlib optional dependency status |
+| POST | `/api/research/factor-analysis` | Offline factor IC and latest factor values |
+| POST | `/api/research/backtest` | Qlib prediction artifact backtest; PortAnaRecord is disabled by default and can be explicitly enabled for isolated workflow tests |
+| POST | `/api/research/model-training` | Offline Qlib LGBModel training with Recorder and SignalRecord; baseline fallback on failure |
+| GET | `/api/research/prediction` | Prediction score from Qlib prediction artifact; baseline fallback when no artifact exists |
+| POST | `/api/research/portfolio-optimization` | Qlib prediction score + volatility constrained portfolio weights |
 
 ```mermaid
 flowchart LR
-  IFIND_PUSH["iFinD Push / Bridge"] --> REDIS["Redis l2llm:ifind:push:quote:{symbol}"]
-  UI["Frontend 1s realtime refresh"] --> API["GET /api/realtime"]
-  API --> REDIS
-  REDIS -->|fresh snapshot| PUSH_QUOTE["provider: iFinD Push"]
-  REDIS -->|miss/stale| IFIND_HTTP["iFinD HTTP real_time_quotation"]
-  IFIND_HTTP -->|failed| SINA["Sina fallback"]
+  DuckDB["DuckDB historical candles"] --> Research["backend/research/qlib_adapter.py"]
+  Qlib["Optional pyqlib + lightgbm"] --> Research
+  Research --> Factor["Factor Analysis"]
+  Research --> Backtest["Backtest"]
+  Research --> Train["Model Training"]
+  Research --> Predict["Prediction Score"]
+  Research --> Portfolio["Portfolio Optimization"]
+  Research --> API["/api/research/*"]
+  API --> UI["React ResearchLab"]
 ```
 
-| 函数/脚本 | 用途 |
-|---|---|
-| `ifind_push_enabled` | 判断是否启用 iFinD Push 快照优先 |
-| `set_ifind_push_quote` | 写入 Redis 推送 quote 快照 |
-| `get_ifind_push_quote` | 读取并校验 Redis 推送 quote 是否过期 |
-| `pushed_quote_to_ifind_shape` | 将推送快照转换为当前 iFinD quote shape |
-| `scripts/ifind_push_bridge.py` | 临时 HTTP 桥接脚本，模拟推送写入 Redis |
-# 注意
+## 2026-06-19 Full Architecture Update
 
-本文档是重构前生成的函数与 UML 快照。当前本地分析主链路已经迁移到
-`backend/analysis/`，`backend/main.py` 中的旧分析函数已在第五阶段删除。
-请以 `docs/architecture_refactor_phase_1_2.md` 和当前代码为准；后续需要时可重新生成本文件。
+### Current boundaries
+
+| Area | Current behavior |
+|---|---|
+| Live Market | Realtime quote, K-line, order book, ticks, seconds MACD, local AI, third-party chart/micro AI |
+| Research Lab | Offline factor analysis, backtest, model training, prediction score, portfolio optimization |
+| Qlib | Offline provider/workflow layer only; not used in realtime quote or WebSocket path |
+| Live storage | SQLite hot write path; live DuckDB writes disabled by default |
+| Research storage | Separate Parquet + Research DuckDB + Qlib Bin provider |
+
+### New or updated files
+
+| File | Role |
+|---|---|
+| `backend/research/qlib_data_pipeline.py` | iFinD history to Parquet/Arrow, Research DuckDB, and Qlib Bin provider |
+| `backend/research/qlib_adapter.py` | Research workflow adapter; provider-first reads; explicit DuckDB fallback only |
+| `backend/db.py` | SQLite/DuckDB persistence, DuckDB write lock diagnostics, live write toggle |
+| `frontend/src/api.ts` | Research pipeline status/sync API clients |
+| `frontend/src/types.ts` | Research pipeline response types |
+| `frontend/src/App.tsx` | Research Lab data pipeline card and workflow panels |
+
+### Qlib data pipeline functions
+
+| Function | Purpose |
+|---|---|
+| `qlib_data_pipeline_status` | Report provider path, iFinD/token state, build lock state, DuckDB rows, calendar/instrument status |
+| `build_qlib_data_from_ifind` | Main sync entry: pull iFinD history, write Parquet, load DuckDB, export Qlib provider |
+| `_parse_ifind_history_tables` | Normalize iFinD HTTP table responses and table-level date fields |
+| `_write_parquet` | Persist normalized historical records as Arrow/Parquet |
+| `_load_parquet_to_duckdb` | Load Parquet files into the Research DuckDB database |
+| `_export_duckdb_to_qlib` | Export daily Qlib Bin provider files, calendars, and instruments |
+
+### Research adapter behavior
+
+| Workflow | Data source behavior |
+|---|---|
+| Factor Analysis | Uses Qlib provider and Alpha158/Alpha360 when available; otherwise reports provider-missing unless explicit fallback is enabled |
+| Model Training | Runs Qlib `LGBModel + Recorder + SignalRecord` when provider data covers the symbol |
+| Prediction Score | Reads Qlib `pred.pkl` or generated prediction artifacts |
+| Backtest | Uses Qlib prediction artifact plus provider/local frame; `PortAnaRecord` disabled by default |
+| Portfolio Optimization | Combines Qlib prediction score with volatility constraints to generate weights |
+
+Research provider resolution order:
+
+```text
+QLIB_PROVIDER_URI
+-> data/research/qlib_data_pipeline/qlib_provider
+-> data/research/qlib_uri
+```
+
+DuckDB fallback is explicit:
+
+```powershell
+$env:RESEARCH_ALLOW_DUCKDB_FALLBACK="1"
+```
+
+### Storage and lock model
+
+```mermaid
+flowchart LR
+  LiveUI["Live Market page"] --> API["FastAPI live APIs"]
+  API --> SQLite["SQLite hot local store\ndata/l2llm.db"]
+  API -. "disabled by default\nLIVE_DUCKDB_WRITES=0" .-> LiveDuck["Live DuckDB\ndata/l2llm.duckdb"]
+  ResearchUI["Research Lab"] --> ResearchAPI["/api/research/*"]
+  ResearchAPI --> Provider["Qlib Provider\nqlib_data_pipeline/qlib_provider"]
+  Pipeline["iFinD sync pipeline"] --> Parquet["Parquet/Arrow"]
+  Parquet --> ResearchDuck["Research DuckDB\nqlib_pipeline.duckdb"]
+  ResearchDuck --> Provider
+```
+
+`backend/db.py::storage_status` reports `busy`, `writeLocked`, `recentEvents`, `pid`, and `liveWritesEnabled`.
+
+Live DuckDB write behavior:
+
+```powershell
+$env:LIVE_DUCKDB_WRITES="0"  # default and recommended
+$env:LIVE_DUCKDB_WRITES="1"  # only for intentional DuckDB live-write testing
+```
+
+### Updated Research APIs
+
+| HTTP | Path | Purpose |
+|---|---|---|
+| GET | `/api/research/qlib/status` | Qlib dependency and provider status |
+| GET | `/api/research/qlib-data/status` | iFinD-to-Qlib pipeline status |
+| POST | `/api/research/qlib-data/ifind-sync` | Build provider from iFinD historical data |
+| POST | `/api/research/factor-analysis` | Factor IC/latest factor values |
+| POST | `/api/research/backtest` | Prediction-based backtest; optional isolated PortAnaRecord |
+| POST | `/api/research/model-training` | Qlib model training workflow |
+| GET | `/api/research/prediction` | Prediction score from Qlib artifacts |
+| POST | `/api/research/portfolio-optimization` | Prediction + risk constrained portfolio weights |
+
+### Qlib pipeline UML
+
+```mermaid
+sequenceDiagram
+  participant UI as Research Lab
+  participant API as FastAPI
+  participant IF as iFinD HTTP
+  participant PQ as Parquet/Arrow
+  participant RDB as Research DuckDB
+  participant QP as Qlib Provider
+  participant QA as qlib_adapter
+
+  UI->>API: POST /api/research/qlib-data/ifind-sync
+  API->>API: acquire global build lock
+  API->>IF: fetch historical candles
+  IF-->>API: table rows + table-level dates
+  API->>PQ: write normalized parquet
+  API->>RDB: load parquet into qlib_pipeline.duckdb
+  API->>QP: export day-frequency bin provider
+  API-->>UI: sync result
+
+  UI->>API: POST /api/research/factor-analysis
+  API->>QA: _load_research_frame()
+  QA->>QP: read provider data
+  QA-->>API: qlib-provider frame
+  API-->>UI: factor metrics
+```
+
+### PortAnaRecord crash note
+
+`ENABLE_QLIB_PORTANA=1` is not recommended in the main FastAPI process on the current Windows Python 3.12 runtime. Isolated testing showed process exit `-1073741819` with a Windows access violation during:
+
+```text
+PortAnaRecord -> normal_backtest -> TopkDropoutStrategy -> cvxpy -> qdldl
+```
+
+`import qdldl` alone reproduces the native crash in this environment. Treat this as a native dependency compatibility issue, not a FastAPI/data issue. Use an isolated Qlib runtime for official `PortAnaRecord`.

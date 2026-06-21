@@ -1,6 +1,8 @@
 import json
 import os
+import threading
 import time
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -87,21 +89,50 @@ def duckdb_enabled() -> bool:
     return os.getenv("USE_DUCKDB", "1") != "0"
 
 
+def live_duckdb_writes_enabled() -> bool:
+    return os.getenv("LIVE_DUCKDB_WRITES", "0") == "1"
+
+
 _duckdb_error: str | None = None
+_duckdb_write_lock = threading.Lock()
+_duckdb_events: list[dict[str, Any]] = []
 
 
-def duckdb_connect():
+def _record_duckdb_event(event: str, **extra: Any) -> None:
+    caller = " > ".join(frame.name for frame in traceback.extract_stack(limit=6)[:-2])
+    _duckdb_events.append(
+        {
+            "time": datetime.now(timezone.utc).isoformat(),
+            "event": event,
+            "pid": os.getpid(),
+            "caller": caller,
+            **extra,
+        }
+    )
+    del _duckdb_events[:-40]
+
+
+def duckdb_connect(*, read_only: bool = False):
     global _duckdb_error
     if not duckdb_enabled():
+        return None
+    if read_only and _duckdb_write_lock.locked():
+        _record_duckdb_event("skip_readonly_during_write", readOnly=read_only)
         return None
     try:
         import duckdb
 
-        connection = duckdb.connect(str(DUCKDB_FILE))
+        if read_only and not DUCKDB_FILE.exists():
+            _record_duckdb_event("skip_missing_readonly", readOnly=read_only)
+            return None
+        _record_duckdb_event("connect_start", readOnly=read_only)
+        connection = duckdb.connect(str(DUCKDB_FILE), read_only=read_only)
+        _record_duckdb_event("connect_ok", readOnly=read_only)
         _duckdb_error = None
         return connection
     except Exception as exc:
         _duckdb_error = str(exc)
+        _record_duckdb_event("connect_error", readOnly=read_only, error=str(exc))
         return None
 
 
@@ -284,57 +315,67 @@ def save_market_candles(
 
 
 def save_market_candles_duckdb(rows: list[dict[str, Any]]) -> int:
-    connection = duckdb_connect()
-    if connection is None or not rows:
+    if not rows:
         return 0
-    now = datetime.now(timezone.utc)
-    try:
-        # DuckDB is the local analytical history store. Delete-then-insert gives
-        # deterministic upserts on the market/symbol/interval/time key.
-        connection.execute("BEGIN TRANSACTION")
-        connection.executemany(
-            """
-            DELETE FROM market_candles
-            WHERE market = ? AND symbol = ? AND interval = ? AND time = ?
-            """,
-            [(row["market"], row["symbol"], row["interval"], row["time"]) for row in rows],
-        )
-        connection.executemany(
-            """
-            INSERT INTO market_candles
-              (market, symbol, interval, time, open, high, low, close, volume, amount, provider, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    row["market"],
-                    row["symbol"],
-                    row["interval"],
-                    row["time"],
-                    row["open"],
-                    row["high"],
-                    row["low"],
-                    row["close"],
-                    row["volume"],
-                    row.get("amount"),
-                    row["provider"],
-                    now,
-                )
-                for row in rows
-            ],
-        )
-        connection.execute("COMMIT")
-        return len(rows)
-    except Exception as exc:
-        global _duckdb_error
-        _duckdb_error = str(exc)
+    if not live_duckdb_writes_enabled():
+        _record_duckdb_event("market_write_skip_disabled", rows=len(rows))
+        return 0
+    with _duckdb_write_lock:
+        _record_duckdb_event("market_write_wait_done", rows=len(rows))
+        connection = duckdb_connect()
+        if connection is None:
+            return 0
+        now = datetime.now(timezone.utc)
         try:
-            connection.execute("ROLLBACK")
-        except Exception:
-            pass
-        return 0
-    finally:
-        connection.close()
+            # DuckDB has a single-writer model. Serialize live writes so page
+            # refreshes, polling, and multiple tabs do not compete for the file.
+            _record_duckdb_event("market_write_start", rows=len(rows))
+            connection.execute("BEGIN TRANSACTION")
+            connection.executemany(
+                """
+                DELETE FROM market_candles
+                WHERE market = ? AND symbol = ? AND interval = ? AND time = ?
+                """,
+                [(row["market"], row["symbol"], row["interval"], row["time"]) for row in rows],
+            )
+            connection.executemany(
+                """
+                INSERT INTO market_candles
+                  (market, symbol, interval, time, open, high, low, close, volume, amount, provider, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        row["market"],
+                        row["symbol"],
+                        row["interval"],
+                        row["time"],
+                        row["open"],
+                        row["high"],
+                        row["low"],
+                        row["close"],
+                        row["volume"],
+                        row.get("amount"),
+                        row["provider"],
+                        now,
+                    )
+                    for row in rows
+                ],
+            )
+            connection.execute("COMMIT")
+            _record_duckdb_event("market_write_end", rows=len(rows))
+            return len(rows)
+        except Exception as exc:
+            global _duckdb_error
+            _duckdb_error = str(exc)
+            _record_duckdb_event("market_write_error", rows=len(rows), error=str(exc))
+            try:
+                connection.execute("ROLLBACK")
+            except Exception:
+                pass
+            return 0
+        finally:
+            connection.close()
 
 
 def list_market_candles(
@@ -383,7 +424,10 @@ def list_market_candles_duckdb(
     interval: str | None = None,
     limit: int = 500,
 ) -> list[dict[str, Any]]:
-    connection = duckdb_connect()
+    if _duckdb_write_lock.locked():
+        _record_duckdb_event("market_read_skip_during_write", market=market, symbol=symbol, interval=interval)
+        return []
+    connection = duckdb_connect(read_only=True)
     if connection is None:
         return []
     conditions = []
@@ -474,36 +518,44 @@ def save_ai_analysis_duckdb(
     local: dict[str, Any],
     third_party: dict[str, Any],
 ) -> int:
-    connection = duckdb_connect()
-    if connection is None:
+    if not live_duckdb_writes_enabled():
+        _record_duckdb_event("analysis_write_skip_disabled", symbol=symbol, interval=interval)
         return 0
-    row_id = time.time_ns()
-    now = datetime.now(timezone.utc)
-    try:
-        connection.execute(
-            """
-            INSERT INTO ai_analysis_history
-              (id, market, symbol, range_name, interval, local_json, third_party_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                row_id,
-                market,
-                symbol,
-                range_name,
-                interval,
-                json.dumps(normalize_json(local), ensure_ascii=False),
-                json.dumps(normalize_json(third_party), ensure_ascii=False),
-                now,
-            ),
-        )
-        return row_id
-    except Exception as exc:
-        global _duckdb_error
-        _duckdb_error = str(exc)
-        return 0
-    finally:
-        connection.close()
+    with _duckdb_write_lock:
+        _record_duckdb_event("analysis_write_wait_done", symbol=symbol, interval=interval)
+        connection = duckdb_connect()
+        if connection is None:
+            return 0
+        row_id = time.time_ns()
+        now = datetime.now(timezone.utc)
+        try:
+            _record_duckdb_event("analysis_write_start", symbol=symbol, interval=interval)
+            connection.execute(
+                """
+                INSERT INTO ai_analysis_history
+                  (id, market, symbol, range_name, interval, local_json, third_party_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row_id,
+                    market,
+                    symbol,
+                    range_name,
+                    interval,
+                    json.dumps(normalize_json(local), ensure_ascii=False),
+                    json.dumps(normalize_json(third_party), ensure_ascii=False),
+                    now,
+                ),
+            )
+            _record_duckdb_event("analysis_write_end", symbol=symbol, interval=interval)
+            return row_id
+        except Exception as exc:
+            global _duckdb_error
+            _duckdb_error = str(exc)
+            _record_duckdb_event("analysis_write_error", symbol=symbol, interval=interval, error=str(exc))
+            return 0
+        finally:
+            connection.close()
 
 
 def list_ai_analysis(
@@ -544,7 +596,10 @@ def list_ai_analysis_duckdb(
     symbol: str | None = None,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
-    connection = duckdb_connect()
+    if _duckdb_write_lock.locked():
+        _record_duckdb_event("analysis_read_skip_during_write", market=market, symbol=symbol)
+        return []
+    connection = duckdb_connect(read_only=True)
     if connection is None:
         return []
     conditions = []
@@ -587,15 +642,21 @@ def list_ai_analysis_duckdb(
 
 
 def storage_status() -> dict[str, Any]:
-    connection = duckdb_connect()
+    busy = _duckdb_write_lock.locked()
+    connection = None if busy else duckdb_connect(read_only=True)
     if connection is not None:
         connection.close()
     return {
         "sqlite": {"enabled": True, "path": str(DB_FILE)},
         "duckdb": {
             "enabled": duckdb_enabled(),
-            "available": connection is not None,
+            "liveWritesEnabled": live_duckdb_writes_enabled(),
+            "available": bool(connection is not None or busy),
+            "busy": busy,
             "path": str(DUCKDB_FILE),
             "error": _duckdb_error,
+            "pid": os.getpid(),
+            "writeLocked": _duckdb_write_lock.locked(),
+            "recentEvents": _duckdb_events[-20:],
         },
     }

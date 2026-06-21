@@ -12,3 +12,9 @@ backend/__pycache__/
 /backend/analysis/providers/__pycache__/
 /L2LLM-clean/
 *.py[cod]
+mlruns/
+
+# Frontend generated files.
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo

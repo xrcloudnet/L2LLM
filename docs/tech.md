@@ -205,3 +205,30 @@ K线操盘技术与形态理论
     │
     └── 核心目标
         └── 识别资金，而非预测价格
+
+2026-06-19 System Addendum
+--------------------------
+
+L2LLM now separates the realtime trading screen from offline research:
+
+- Live Market: realtime market data, K-line, Level2 book, ticks, seconds MACD, local AI, third-party chart/micro AI.
+- Research Lab: Qlib factor analysis, backtest, model training, prediction score, and portfolio optimization.
+- Data Pipeline: iFinD HTTP history -> Parquet/Arrow -> Research DuckDB -> Qlib Bin provider.
+
+Research storage paths:
+
+```text
+data/research/qlib_data_pipeline/parquet/
+data/research/qlib_data_pipeline/qlib_pipeline.duckdb
+data/research/qlib_data_pipeline/qlib_provider/
+```
+
+Safety defaults:
+
+```powershell
+$env:LIVE_DUCKDB_WRITES="0"
+$env:RESEARCH_ALLOW_DUCKDB_FALLBACK="0"
+$env:ENABLE_QLIB_PORTANA="0"
+```
+
+`PortAnaRecord` should be run only in an isolated Qlib environment on this machine because the current Windows Python 3.12 stack can crash inside `cvxpy -> qdldl`.

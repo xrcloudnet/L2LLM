@@ -158,3 +158,37 @@ treeView-beta
         Dash
         Streamlit
 ```
+
+## 2026-06-19 L2LLM Research Lab mapping
+
+L2LLM uses Qlib as an offline research and model factory. The realtime system remains separate.
+
+```mermaid
+flowchart TB
+  Live["Live Market\nquotes / ticks / order book / seconds MACD / AI"]:::live
+  Research["Research Lab\nfactor / backtest / training / prediction / portfolio"]:::research
+  IF["iFinD HTTP history"]
+  PQ["Parquet + Arrow"]
+  RDB["Research DuckDB"]
+  QP["Qlib Bin Provider"]
+  Qlib["pyqlib workflows"]
+
+  IF --> PQ --> RDB --> QP --> Qlib --> Research
+  Live -. "no Qlib import in realtime path" .- Research
+
+  classDef live fill:#132238,stroke:#2b6cb0,color:#fff;
+  classDef research fill:#1f2a1f,stroke:#38a169,color:#fff;
+```
+
+Current workflow mapping:
+
+| Research page action | Backend module | Primary data source |
+|---|---|---|
+| Factor Analysis | `backend/research/qlib_adapter.py` | Qlib provider, Alpha158/Alpha360 |
+| Model Training | `backend/research/qlib_adapter.py` | Qlib provider + `LGBModel` |
+| Prediction Score | `backend/research/qlib_adapter.py` | Qlib `pred.pkl` / prediction artifact |
+| Backtest | `backend/research/qlib_adapter.py` | Prediction artifact + provider frame |
+| Portfolio Optimization | `backend/research/qlib_adapter.py` | Prediction score + risk constraints |
+| Data Pipeline | `backend/research/qlib_data_pipeline.py` | iFinD -> Parquet -> DuckDB -> Qlib Bin |
+
+`PortAnaRecord` is intentionally disabled in the main FastAPI process by default because the current Windows Python 3.12 stack can crash in `cvxpy -> qdldl`.

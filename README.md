@@ -1,153 +1,248 @@
-﻿# L2LLM è‚¡ç¥¨ AI è¡Œæƒ…
+# L2LLM 股票 AI 行情研究系统
 
-L2LLM æ˜¯ä¸€ä¸ªæœ¬åœ°è‚¡ç¥¨è¡Œæƒ…ç ”ç©¶é¢æ¿ï¼Œæ”¯æŒä¸­å›½ A è‚¡ã€ç¾Žè‚¡ã€æ¸¯è‚¡ã€‚ç³»ç»ŸåŒ…å«æŠ¥ä»·ã€ç›˜å£ã€Kçº¿ã€ç§’çº§ tickã€ä¸»å›¾ MACDã€ç§’çº§ MACDã€DDE èµ„é‡‘æµã€æœ¬åœ° AI åˆ¤æ–­ã€ç¬¬ä¸‰æ–¹ OpenAI/Gemini ç‹¬ç«‹åˆ†æžï¼Œä»¥åŠä¸‰å¸‚åœºä»“ä½ç®¡ç†ã€‚
+L2LLM 是一个本地股票行情研究与 AI 辅助判断系统，支持中国 A 股、美股、港股。系统包含行情、盘口、K线、WebSocket tick、主图 MACD、秒级 MACD、DDE 资金流、Wyckoff、本地 AI 判断、第三方 OpenAI/Gemini 独立分析，以及三市场仓位管理。
 
-> è¾“å‡ºä»…ç”¨äºŽè¡Œæƒ…ç ”ç©¶å’Œè¾…åŠ©å†³ç­–ï¼Œä¸æž„æˆæŠ•èµ„å»ºè®®ã€‚
+> 输出仅用于行情研究和策略辅助，不构成投资建议。
 
-## è¿è¡Œ
+## 技术栈
+
+- 后端：FastAPI
+- 数据处理：Pandas
+- A 股数据源：iFinD HTTP API -> AKShare/Eastmoney/Sina fallback -> 本地历史兜底
+- 美股/港股数据源：Moomoo OpenD -> Yahoo Finance -> Twelve Data fallback -> 本地历史兜底
+- 新前端：React + TypeScript + PixiJS + Vite
+- 实时通道：FastAPI WebSocket `/ws/ticks`，失败时前端回退 `/api/realtime`
+- 本地 AI：模块化规则引擎，覆盖盘口、K线、DDE、MACD、Wyckoff、短线行为信号
+- 第三方 AI：OpenAI/ChatGPT 或 Gemini，Chart/Micro 双模块后台低频独立分析
+- 高频缓存：Redis/Memurai，失败时回退进程内缓存
+- 本地数据库：DuckDB + SQLite
+
+## 当前能力
+
+- 主图 K线支持 `1m/2m/5m/15m/30m/60m/1d/1wk/1mo/3mo/6mo`。
+- range 支持 `1d/5d/1mo/3mo/6mo/ytd/1y/3y/5y/10y/all`。
+- PixiJS 主图支持 K线、成交量、MA、MACD、十字光标、滚轮缩放、拖拽平移和实时价格线。
+- Level2 盘口、逐笔成交、大单标记、主力资金流、盘口热力图、冰山订单识别已经接入新前端。
+- Local AI View、K-line Recognition、Wyckoff 已移动到主图下方。
+- 第三方 AI 分为 `chart` 和 `micro`：
+  - `chart` 只分析主图 candles，随 range/interval 切换刷新。
+  - `micro` 只分析 ticks/orderBook/orderFlow，不随主图 interval 切换刷新。
+- 第三方 AI prompt 和输出约束已切换为英文 JSON。
+- 涨跌颜色统一为上涨红色、下跌绿色。
+
+## 启动
+
+后端：
 
 ```powershell
 .\run_fastapi.ps1
 ```
 
-æ‰“å¼€ï¼š
+新前端：
 
-```text
-http://localhost:5177
+```powershell
+npm run frontend:dev
 ```
 
-## æŠ€æœ¯æ ˆ
+构建前端：
 
-- åŽç«¯ï¼šFastAPI
-- æ•°æ®å¤„ç†ï¼šPandas
-- A è‚¡æ•°æ®æºï¼šiFinD HTTP API -> AKShare/Eastmoney/Sina fallback
-- ç¾Žè‚¡/æ¸¯è‚¡æ•°æ®æºï¼šMoomoo OpenD -> Yahoo Finance -> Twelve Data fallback
-- æœ¬åœ° AIï¼šè§„åˆ™å¼•æ“Žï¼Œè¦†ç›–ç›˜å£ã€Kçº¿ã€DDEã€MACDã€çŸ­çº¿è¡Œä¸ºä¿¡å·
-- ç¬¬ä¸‰æ–¹ AIï¼šOpenAI/ChatGPT æˆ– Geminiï¼ŒåŽå°ä½Žé¢‘ç‹¬ç«‹åˆ†æžï¼Œä¸é˜»å¡žæœ¬åœ° AI
-- é«˜é¢‘ç¼“å­˜ï¼šRedis/Memuraiï¼Œå¤±è´¥æ—¶å›žé€€è¿›ç¨‹å†…ç¼“å­˜
-- æœ¬åœ°æ•°æ®åº“ï¼šDuckDB + SQLite
-- å‰ç«¯ï¼šåŽŸç”Ÿ HTML/CSS/JavaScript + Canvas
+```powershell
+npm run frontend:build
+```
 
-## å½“å‰èƒ½åŠ›
+根目录 `npm start` 等价于启动后端脚本：
 
-- ä¸»å›¾ Kçº¿æ”¯æŒ `1m/2m/5m/15m/30m/60m/1d/1wk/1mo/3mo/6mo`ã€‚
-- range æ”¯æŒ `1d/5d/1mo/3mo/6mo/ytd/1y/3y/5y/10y/all`ã€‚
-- ç§’çº§å®žæ—¶è¡Œæƒ…é€šè¿‡ `/api/realtime` æ¯ç§’åˆ·æ–°ã€‚
-- ç§’çº§ MACD ç‹¬ç«‹ä½¿ç”¨å½“æ—¥å®žæ—¶ tick èšåˆ 3 ç§’ barï¼Œä¸å—ä¸»å›¾ range/interval å½±å“ã€‚
-- ä¸»å›¾ MACD ä½¿ç”¨å½“å‰ä¸»å›¾ candlesï¼Œä¾‹å¦‚ `1Y+1d` æ˜¯æ—¥K MACDï¼Œ`1D+1m` æ˜¯1åˆ†é’Ÿ MACDï¼Œ`10Y+1wk` æ˜¯å‘¨K MACDã€‚
-- ç¬¬ä¸‰æ–¹ AI é¢æ¿æœ‰â€œå¯åŠ¨/å…³é—­â€å•é€‰æŒ‰é’®ã€‚å…³é—­åŽä¸è¯·æ±‚ OpenAI/Geminiï¼Œåªæ˜¾ç¤ºå·²æœ‰ç¼“å­˜ï¼›æ— ç¼“å­˜åˆ™ä¸ºç©ºã€‚
-- ç¬¬ä¸‰æ–¹ AI é»˜è®¤ 300 ç§’ä½Žé¢‘ç¼“å­˜ï¼ŒåŽå°è¯·æ±‚ï¼Œä¸æ‹–æ…¢æœ¬åœ° AIã€‚
-- æ¶¨è·Œé¢œè‰²ç»Ÿä¸€ä¸ºä¸Šæ¶¨çº¢è‰²ã€ä¸‹è·Œç»¿è‰²ã€‚
+```powershell
+npm start
+```
 
 ## API
 
-| è·¯å¾„ | è¯´æ˜Ž |
+| 路径 | 说明 |
 |---|---|
-| `GET /api/health` | å¥åº·æ£€æŸ¥ï¼Œè¿”å›ž Redisã€DuckDBã€AI é…ç½®çŠ¶æ€ |
-| `GET /api/market` | è¡Œæƒ…ã€Kçº¿ã€ç›˜å£ã€èµ„é‡‘æµ |
-| `GET /api/realtime` | ç§’çº§å®žæ—¶ quote |
-| `POST /api/analyze` | æœ¬åœ° AI + ç¬¬ä¸‰æ–¹ AI ç‹¬ç«‹åˆ†æž |
-| `GET /api/portfolio` | ä»“ä½å¿«ç…§ |
-| `POST /api/portfolio/trades` | ä¿å­˜äº¤æ˜“ |
-| `GET /api/history/candles` | æŸ¥è¯¢æœ¬åœ° Kçº¿åŽ†å² |
-| `GET /api/history/analysis` | æŸ¥è¯¢ AI åˆ¤æ–­åŽ†å² |
+| `GET /api/health` | 健康检查，返回 Redis、DuckDB、AI、数据源配置状态 |
+| `GET /api/market` | 行情、K线、盘口、资金流 |
+| `GET /api/realtime` | 轻量实时 quote |
+| `WS /ws/ticks` | WebSocket tick 推送 |
+| `POST /api/analyze` | 本地 AI + 第三方 Chart/Micro AI |
+| `GET /api/portfolio` | 仓位快照 |
+| `POST /api/portfolio/trades` | 保存交易 |
+| `GET /api/history/candles` | 查询本地 K线历史 |
+| `GET /api/history/analysis` | 查询 AI 判断历史 |
+| `GET /api/ifind/push/ticks` | 查看 iFinD Push tick 缓存 |
 
-## OpenAI / Gemini
+## 环境变量示例
 
-OpenAIï¼š
+OpenAI：
 
 ```powershell
 $env:AI_PROVIDER="openai"
-$env:OPENAI_API_KEY="ä½ çš„å¯†é’¥"
 $env:USE_OPENAI="1"
+$env:OPENAI_API_KEY="<your-openai-key>"
 $env:OPENAI_MODEL="gpt-5-mini"
-.\run_fastapi.ps1
 ```
 
-Geminiï¼š
+Gemini：
 
 ```powershell
 $env:AI_PROVIDER="gemini"
-$env:GEMINI_API_KEY="ä½ çš„å¯†é’¥"
+$env:GEMINI_API_KEY="<your-gemini-key>"
 $env:GEMINI_MODEL="gemini-2.5-flash"
-.\run_fastapi.ps1
 ```
 
-å¯è°ƒå‚æ•°ï¼š
+Redis / DuckDB：
 
 ```powershell
-$env:THIRD_PARTY_AI_TIMEOUT="20"
-$env:THIRD_PARTY_AI_MIN_INTERVAL="300"
-$env:OPENAI_MAX_OUTPUT_TOKENS="1000"
-$env:OPENAI_REASONING_EFFORT="minimal"
-```
-
-## Redis + DuckDB
-
-```powershell
-docker compose -f docker-compose.storage.yml up -d
-
 $env:USE_REDIS="1"
 $env:REDIS_HOST="127.0.0.1"
 $env:REDIS_PORT="6379"
 $env:REDIS_DB="0"
 $env:USE_DUCKDB="1"
-
-.\run_fastapi.ps1
 ```
 
-- Redisï¼šçŸ­ TTL é«˜é¢‘ç¼“å­˜ï¼ŒåŒ…æ‹¬è¡Œæƒ…ã€ç›˜å£ã€iFinD tokenã€ç¬¬ä¸‰æ–¹ AI ç»“æžœã€‚
-- DuckDBï¼šKçº¿åŽ†å²ä¸Ž AI åˆ¤æ–­åŽ†å²çš„æœ¬åœ°åˆ†æžåž‹å­˜å‚¨ï¼Œæ–‡ä»¶ä½äºŽ `data/l2llm.duckdb`ã€‚
-- SQLiteï¼šè½»é‡æœ¬åœ°æ•°æ®åº“ï¼Œæ–‡ä»¶ä½äºŽ `data/l2llm.db`ï¼Œä¹Ÿä½œä¸ºå¤–éƒ¨æ•°æ®å¤±è´¥æ—¶çš„æœ¬åœ°åŽ†å²å…œåº•ã€‚
+iFinD：
 
-## æ–‡æ¡£
+```powershell
+$env:USE_IFIND="1"
+$env:IFIND_ACCESS_TOKEN="<your-ifind-access-token>"
+$env:IFIND_REFRESH_TOKEN="<your-ifind-refresh-token>"
+$env:USE_IFIND_PUSH="1"
+```
 
-å®Œæ•´å‡½æ•°æ¸…å•ã€åŠŸèƒ½è¯´æ˜Žå’Œ UML å›¾è§ï¼š
+Moomoo：
+
+```powershell
+$env:USE_MOOMOO="1"
+$env:MOOMOO_HOST="127.0.0.1"
+$env:MOOMOO_PORT="11111"
+```
+
+Twelve Data：
+
+```powershell
+$env:TWELVE_DATA_API_KEY="<your-twelve-data-api-key>"
+```
+
+## 本地存储
+
+- Redis：短 TTL 高频缓存，包括行情、盘口、iFinD token、iFinD push tick、第三方 AI 结果。
+- DuckDB：K线历史与 AI 判断历史的本地分析型存储，文件位于 `data/l2llm.duckdb`。
+- SQLite：轻量本地数据库，文件位于 `data/l2llm.db`，也作为外部数据失败时的本地历史兜底。
+
+本地数据库文件较大，不能提交到 GitHub；应通过 `.gitignore` 忽略。
+
+## 诊断
+
+```powershell
+python backend\test.py
+python scripts\read_duckdb.py counts
+python scripts\openai_probe.py
+npm --prefix frontend run build
+```
+
+## Research Lab / Qlib
+
+Qlib is integrated as an optional offline research and model-factory layer. It is intentionally not part of the realtime market watching path.
+
+- Realtime system: quote, order book, ticks, seconds MACD, local AI, third-party AI.
+- Research Lab: factor analysis, backtest, model training, prediction score, portfolio optimization.
+- Backend APIs: `/api/research/qlib/status`, `/api/research/factor-analysis`, `/api/research/backtest`, `/api/research/model-training`, `/api/research/prediction`, `/api/research/portfolio-optimization`.
+- Frontend: switch from `Live Market` to `Research Lab` in the React/PixiJS app.
+- Optional packages: install `pyqlib` and `lightgbm` to enable real Qlib `LGBModel + Recorder + SignalRecord` model training. If Qlib training fails, the backend falls back to the local DuckDB baseline and returns the fallback reason.
+- Optional Qlib market data: set `QLIB_PROVIDER_URI` to a complete Qlib provider directory when you want `PortAnaRecord` to generate official portfolio analysis artifacts. Without it, Backtest uses the Qlib prediction artifact with local DuckDB prices and reports the PortAnaRecord provider error.
+- Portfolio Optimization uses Qlib prediction artifacts when available, combines them with realized volatility, and applies long-only, `maxWeight`, `minProbability`, and residual `CASH` constraints.
+
+健康检查：
+
+```text
+http://127.0.0.1:5177/api/health
+```
+
+## 文档
+
+完整函数清单、功能说明和 UML 图见：
 
 ```text
 docs/project_functions_uml.md
 ```
 
-ä¾èµ–å®‰è£…ä¸Žæœ¬åœ°æœåŠ¡å‡†å¤‡è§ï¼š
+依赖安装与本地服务准备见：
 
 ```text
 docs/dependencies.md
 ```
 
-## OpenAI è¿žé€šæ€§è¯Šæ–­
+## 2026-06-19 Update: Live, Research, Qlib Pipeline
 
-ä¸æ‰“å°å¯†é’¥ï¼Œåªæµ‹è¯•æœ€å° Responses API è¯·æ±‚ï¼š
+The current architecture deliberately separates realtime watching from offline research:
 
-```powershell
-python scripts\openai_probe.py
-```
+- Live Market handles quotes, order book, ticks, seconds MACD, local AI, third-party chart/micro AI, and portfolio display.
+- Research Lab handles factor analysis, backtest, model training, prediction score, and portfolio optimization.
+- Qlib remains an offline research/model-factory layer. It is not imported by the realtime quote or WebSocket path.
 
-## iFinD Push Cache
+### Research data pipeline
 
-A è‚¡å®žæ—¶ quote çŽ°åœ¨æ”¯æŒæŽ¨é€ç¼“å­˜ä¼˜å…ˆçº§ï¼š
+The Qlib data pipeline is implemented in `backend/research/qlib_data_pipeline.py`.
 
-```text
-iFinD Push Redis snapshot -> iFinD HTTP real_time_quotation -> Sina fallback
-```
-
-å¯åŠ¨åŽç«¯æ—¶é»˜è®¤å¯ç”¨ï¼š
-
-```powershell
-$env:USE_IFIND_PUSH="1"
-$env:IFIND_PUSH_TTL="6"
-$env:IFIND_PUSH_STALE_SECONDS="8"
-.\run_fastapi.ps1
-```
-
-å½“å‰å…ˆæä¾› HTTP æ¡¥æŽ¥è„šæœ¬ï¼ŒæŠŠ iFinD å®žæ—¶æŠ¥ä»·å†™å…¥ Redis æŽ¨é€ç¼“å­˜ï¼š
-
-```powershell
-python scripts\ifind_push_bridge.py 688981 600519 --interval 1 --concurrency 5
-```
-
-æ­£å¼ iFinD æŽ¨é€ SDK æŽ¥å…¥æ—¶ï¼Œåªéœ€è¦æŒ‰åŒæ ·æ ¼å¼å†™å…¥ Redis keyï¼š
+Flow:
 
 ```text
-l2llm:ifind:push:quote:SH688981
+iFinD HTTP history -> Arrow/Parquet -> Research DuckDB -> Qlib Bin provider -> Research Lab workflows
 ```
 
+Generated files:
+
+```text
+data/research/qlib_data_pipeline/parquet/
+data/research/qlib_data_pipeline/qlib_pipeline.duckdb
+data/research/qlib_data_pipeline/qlib_provider/
+```
+
+Pipeline APIs:
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/api/research/qlib-data/status` | Pipeline status, iFinD token status, build lock state, DuckDB rows, provider path |
+| `POST` | `/api/research/qlib-data/ifind-sync` | Pull historical data from iFinD, write Parquet/DuckDB, export Qlib Bin |
+
+The pipeline has a process-global build lock. If another sync is running, the API returns `409 QLIB_DATA_PIPELINE_BUSY`.
+
+Only daily Qlib Bin export is currently supported. Weekly/monthly data can be stored in Parquet/DuckDB, but Qlib provider export currently targets day frequency.
+
+### Research provider behavior
+
+`backend/research/qlib_adapter.py` resolves the provider in this order:
+
+1. `QLIB_PROVIDER_URI`
+2. `data/research/qlib_data_pipeline/qlib_provider`
+3. `data/research/qlib_uri`
+
+Research defaults to Qlib provider reads. It no longer silently reads the Live DuckDB database. DuckDB fallback is explicit only:
+
+```powershell
+$env:RESEARCH_ALLOW_DUCKDB_FALLBACK="1"
+```
+
+Returned data source labels include `qlib-provider`, `qlib-provider-missing`, and `duckdb-fallback`.
+
+### Live storage behavior
+
+Live storage now uses SQLite as the hot local write path. Live DuckDB writes are disabled by default to avoid Windows file-lock contention during page load and health checks:
+
+```powershell
+$env:LIVE_DUCKDB_WRITES="0"
+```
+
+Set `LIVE_DUCKDB_WRITES=1` only when intentionally testing DuckDB live writes. The current safer default keeps K-line and AI history in SQLite while Research uses a separate DuckDB file under `data/research/`.
+
+### PortAnaRecord safety note
+
+Qlib `PortAnaRecord` is disabled by default:
+
+```powershell
+$env:ENABLE_QLIB_PORTANA="0"
+```
+
+On the current Windows Python 3.12 stack, enabling PortAnaRecord can terminate the FastAPI process with a native access violation. The failure has been isolated to the `qdldl` native extension imported through `cvxpy` during Qlib strategy/exchange initialization, not to FastAPI or market data.
+
+Use PortAnaRecord only in an isolated Qlib environment or subprocess. Recommended path: Python 3.10/3.11 dedicated Qlib environment with compatible `numpy`, `cvxpy`, and `qdldl` versions.

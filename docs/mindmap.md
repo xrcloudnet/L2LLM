@@ -127,3 +127,49 @@ mindmap
         情绪
         主力行为
       核心目标：识别资金而非预测价格
+## 2026-06-19 L2LLM system mindmap addendum
+
+```mermaid
+mindmap
+  root((L2LLM))
+    Live Market
+      Realtime quote
+      K-line and PixiJS rendering
+      Level2 order book
+      Ticks and tape
+      Seconds MACD
+      Local AI
+      Third-party AI
+        Chart analysis
+        Microstructure analysis
+    Research Lab
+      Qlib Data Pipeline
+        iFinD history
+        Parquet and Arrow
+        Research DuckDB
+        Qlib Bin provider
+      Factor Analysis
+        Alpha158
+        Alpha360
+      Model Training
+        LGBModel
+        Recorder
+        SignalRecord
+      Backtest
+        Prediction artifact workflow
+        PortAnaRecord isolated only
+      Prediction Score
+        pred.pkl
+      Portfolio Optimization
+        Prediction score
+        Volatility constraints
+    Storage
+      SQLite live hot path
+      Redis cache
+      DuckDB optional live analytics
+      Research DuckDB separated
+    Safety Defaults
+      LIVE_DUCKDB_WRITES off
+      RESEARCH_ALLOW_DUCKDB_FALLBACK off
+      ENABLE_QLIB_PORTANA off
+```

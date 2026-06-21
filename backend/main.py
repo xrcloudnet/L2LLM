@@ -11,7 +11,7 @@ from typing import Any
 import akshare as ak
 import httpx
 import pandas as pd
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -43,6 +43,16 @@ from backend.providers.common import (
     synthesize_order_book,
 )
 from backend.providers.local_cache import fallback_to_local_market, local_cached_market_payload
+from backend.research import (
+    backtest as research_backtest,
+    build_qlib_data_from_ifind as research_build_qlib_data_from_ifind,
+    factor_analysis as research_factor_analysis,
+    model_training as research_model_training,
+    portfolio_optimization as research_portfolio_optimization,
+    prediction_score as research_prediction_score,
+    qlib_data_pipeline_status as research_qlib_data_pipeline_status,
+    qlib_status as research_qlib_status,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +68,7 @@ PORTFOLIO_MARKETS = {
 app = FastAPI(title="L2LLM Stock AI", version="0.2.0")
 cache: dict[str, tuple[float, Any]] = {}
 third_party_ai_pending: set[str] = set()
+market_candle_save_pending: set[str] = set()
 request_logger = logging.getLogger("uvicorn.error")
 
 
@@ -119,16 +130,25 @@ def schedule_market_candle_save(
 ) -> None:
     if not candles:
         return
-    asyncio.create_task(
-        asyncio.to_thread(
-            save_market_candles,
-            market=market,
-            symbol=symbol,
-            interval=interval,
-            provider=provider,
-            candles=candles,
-        )
-    )
+    key = f"{market}:{symbol}:{interval}"
+    if key in market_candle_save_pending:
+        return
+    market_candle_save_pending.add(key)
+
+    async def runner() -> None:
+        try:
+            await asyncio.to_thread(
+                save_market_candles,
+                market=market,
+                symbol=symbol,
+                interval=interval,
+                provider=provider,
+                candles=candles,
+            )
+        finally:
+            market_candle_save_pending.discard(key)
+
+    asyncio.create_task(runner())
 
 
 
@@ -1700,16 +1720,16 @@ async def ai_analysis_blocking_legacy(payload: dict[str, Any]) -> dict[str, Any]
 
     cached = cache_get(key, min_interval)
     if cached is not None:
-        return {**cached, "cached": True, "aiReason": cached.get("aiReason") or f"第三方API低频缓存，{min_interval:.0f}s 内不重复请求。"}
+        return {**cached, "cached": True, "aiReason": cached.get("aiReason") or f"Third-party AI low-frequency cache; no repeat request within {min_interval:.0f}s."}
 
     try:
-        # 第三方AI独立做低频技术判断，避免拥塞时每轮行情刷新都打到外部API。
+        # Third-party AI runs as a throttled independent analysis so market refreshes do not overload external APIs.
         if provider == "gemini":
             result = await asyncio.wait_for(gemini_seconds_macd_analysis(payload), timeout=timeout)
         else:
             result = await asyncio.wait_for(openai_seconds_macd_analysis(payload), timeout=timeout)
     except asyncio.TimeoutError:
-        result = third_party_unavailable(provider, "timeout", f"第三方API超过 {timeout:.0f}s 未返回，已先展示本地分析。")
+        result = third_party_unavailable(provider, "timeout", f"Third-party AI did not return within {timeout:.0f}s; local analysis is shown first.")
 
     return cache_set(key, result, min_interval)
 
@@ -1721,7 +1741,7 @@ async def request_third_party_ai(provider: str, payload: dict[str, Any], timeout
             return await asyncio.wait_for(gemini_third_party_analysis(payload, analysis_type), timeout=timeout)
         return await asyncio.wait_for(openai_third_party_analysis(payload, analysis_type), timeout=timeout)
     except asyncio.TimeoutError:
-        return third_party_unavailable(provider, "timeout", f"第三方API超过 {timeout:.0f}s 未返回，已先展示本地分析。", analysis_type=analysis_type)
+        return third_party_unavailable(provider, "timeout", f"Third-party AI did not return within {timeout:.0f}s; local analysis is shown first.", analysis_type=analysis_type)
 
 
 async def refresh_third_party_ai_cache(
@@ -1819,14 +1839,14 @@ async def ai_analysis_one(payload: dict[str, Any], analysis_type: str) -> dict[s
             # retrying in the background after a small cooldown so the UI can
             # recover without the user toggling the switch.
             schedule_third_party_refresh(key, provider, payload, analysis_type, timeout, min_interval)
-        return {**cached, "cached": True, "aiReason": cached.get("aiReason") or f"第三方API低频缓存，{min_interval:.0f}s 内不重复请求。"}
+        return {**cached, "cached": True, "aiReason": cached.get("aiReason") or f"Third-party AI low-frequency cache; no repeat request within {min_interval:.0f}s."}
 
     if payload.get("enableThirdPartyAi") is False:
-        return third_party_unavailable(provider, "disabled", "第三方AI开关已关闭，且当前标的暂无缓存结果。", analysis_type=analysis_type)
+        return third_party_unavailable(provider, "disabled", "Third-party AI is disabled and no cached result exists for this symbol.", analysis_type=analysis_type)
 
     schedule_third_party_refresh(key, provider, payload, analysis_type, timeout, min_interval)
 
-    return third_party_unavailable(provider, "pending", "第三方AI已转入后台低频请求，本地分析先返回；结果会在后续刷新中显示。", analysis_type=analysis_type)
+    return third_party_unavailable(provider, "pending", "Third-party AI is running in the background; local analysis is returned first and the result will appear on a later refresh.", analysis_type=analysis_type)
 
 
 async def ai_analysis(payload: dict[str, Any], heuristic: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1874,7 +1894,7 @@ def third_party_unavailable(provider: str, status: str, reason: str, request_id:
 
 def parse_ai_json(text: str | None) -> dict[str, Any]:
     if not text:
-        raise ValueError("第三方AI没有返回文本内容。")
+        raise ValueError("Third-party AI returned no text content.")
     source = text.strip()
     if source.startswith("```"):
         source = re.sub(r"^```(?:json)?\s*", "", source, flags=re.IGNORECASE).strip()
@@ -1891,11 +1911,11 @@ def parse_ai_json(text: str | None) -> dict[str, Any]:
         if recovered:
             return {
                 **recovered,
-                "_parseWarning": f"第三方AI返回JSON不完整，已提取可用字段：{exc.msg}。片段：{preview}",
+                "_parseWarning": f"Third-party AI returned incomplete JSON; extracted usable fields: {exc.msg}. Snippet: {preview}",
             }
-        raise ValueError(f"第三方AI返回内容不是完整JSON：{exc.msg}。片段：{preview}") from exc
+        raise ValueError(f"Third-party AI response is not complete JSON: {exc.msg}. Snippet: {preview}") from exc
     if not isinstance(parsed, dict):
-        raise ValueError("第三方AI JSON 顶层不是对象。")
+        raise ValueError("Third-party AI JSON root must be an object.")
     return parsed
 
 
@@ -1943,18 +1963,18 @@ def recover_partial_ai_json(source: str) -> dict[str, Any] | None:
             "detected": False,
             "side": "none",
             "confidence": 0,
-            "evidence": "JSON截断，未提取到完整冰山字段",
+            "evidence": "JSON was truncated; iceberg fields were not fully available",
         },
         "institutionalBehavior": {
-            "classification": "未知",
+            "classification": "unknown",
             "confidence": 0,
-            "evidence": "JSON截断，未提取到完整机构行为字段",
+            "evidence": "JSON was truncated; institutional behavior fields were not fully available",
         },
         "opportunity30s": {
-            "direction": direction or "震荡",
+            "direction": direction or "neutral",
             "probability": int(round(confidence)) if confidence is not None else 0,
-            "entryTrigger": "等待完整信号",
-            "invalidation": "等待完整信号",
+            "entryTrigger": "Wait for a complete signal",
+            "invalidation": "Wait for a complete signal",
         },
     }
 
@@ -2069,24 +2089,24 @@ def third_party_prompt(analysis_type: str, payload: dict[str, Any]) -> tuple[str
     if analysis_type == "chart":
         compact = compact_chart_payload(payload)
         return (
-            "你是主图K线分析助手。你只分析主图 candles，对当前 range/interval 的趋势、支撑压力、MACD/量价/K线结构做判断。必须强调不构成投资建议。输出JSON。",
-            "请基于主图K线独立判断，返回字段：direction, confidence, summary, reasons, risks, action, score, signalLabel, signalReasons。direction只能是偏多/偏空/震荡；action只能是 BUY/WAIT/SELL；summary不超过100字；reasons和risks最多3条。",
+            "You are a main-chart technical analysis assistant. Analyze only the provided main-chart candles for the current range and interval, including trend, support/resistance, MACD, volume-price behavior, and candlestick structure. This is not investment advice. Return JSON only, in English.",
+            "Make an independent judgment from the main-chart candles. Return strict JSON with fields: direction, confidence, summary, reasons, risks, action, score, signalLabel, signalReasons. direction must be bullish, bearish, or neutral; action must be BUY, WAIT, or SELL; confidence and score are integers from 0 to 100; summary must be concise English; reasons, risks, and signalReasons must each contain at most 3 concise English items.",
             compact,
         )
     compact = compact_micro_payload(payload)
     return (
-        "你是市场微观结构分析助手。只分析实时ticks、盘口orderbook和委托流衍生特征，识别冰山订单、机构吸收/压单/撤单诱导、短线流动性失衡，并预测未来30秒交易机会。只输出短JSON，不写长段落。",
+        "You are a market microstructure analysis assistant. Analyze only realtime ticks, order book, and derived order-flow features. Identify iceberg orders, institutional absorption or pressure, spoofing/trap risk, short-term liquidity imbalance, and the next 30-second opportunity. Return compact JSON only, in English.",
         (
-            "返回严格JSON，字段必须完整且不得省略："
+            "Return strict JSON and include every field without omission: "
             "direction, confidence, summary, reasons, risks, action, score, signalLabel, signalReasons, "
-            "icebergOrder, institutionalBehavior, opportunity30s。"
-            "direction只能是偏多/偏空/震荡；confidence和score为0-100整数；"
-            "summary不超过60字；reasons/risks/signalReasons各3条以内且每条20字以内；"
-            "action只能是 BUY/WAIT/SELL/AVOID；signalLabel用2-6字短标签。"
-            "icebergOrder必须是{detected:boolean, side:string, confidence:number, evidence:string}，side只能是bid/ask/none。"
-            "institutionalBehavior必须是{classification:string, confidence:number, evidence:string}。"
-            "opportunity30s必须是{direction:string, probability:number, entryTrigger:string, invalidation:string}。"
-            "所有 evidence/trigger/invalidation 保持简洁但具体。"
+            "icebergOrder, institutionalBehavior, opportunity30s. "
+            "direction must be bullish, bearish, or neutral; confidence and score are integers from 0 to 100; "
+            "summary must be one concise English sentence; reasons, risks, and signalReasons must each contain at most 3 concise English items; "
+            "action must be BUY, WAIT, SELL, or AVOID; signalLabel must be 2-6 English words. "
+            "icebergOrder must be {detected:boolean, side:string, confidence:number, evidence:string}; side must be bid, ask, or none. "
+            "institutionalBehavior must be {classification:string, confidence:number, evidence:string}. "
+            "opportunity30s must be {direction:string, probability:number, entryTrigger:string, invalidation:string}. "
+            "Keep evidence, triggers, and invalidation levels concise but specific."
         ),
         compact,
     )
@@ -2487,6 +2507,37 @@ async def realtime_quote(symbol: str = "600519"):
         raise HTTPException(status_code=502, detail=f"realtime quote unavailable: {exc}") from exc
 
 
+@app.websocket("/ws/ticks")
+async def websocket_ticks(
+    websocket: WebSocket,
+    symbol: str = "600519",
+    interval: float = 1.0,
+    marketTimeZone: str | None = None,
+    clientTimeZone: str | None = None,
+):
+    await websocket.accept()
+    interval = max(0.5, min(float(interval or 1.0), 10.0))
+    try:
+        while True:
+            try:
+                payload = await realtime_quote(symbol)
+                try:
+                    a_share = normalize_a_share_symbol(symbol)
+                    if a_share:
+                        quote_payload = await sina_quote(a_share)
+                        payload["orderBook"] = quote_payload.get("orderBook")
+                except Exception:
+                    pass
+                await websocket.send_json(payload)
+            except HTTPException as exc:
+                await websocket.send_json({"symbol": symbol, "error": exc.detail, "statusCode": exc.status_code, "updatedAt": now_iso()})
+            except Exception as exc:
+                await websocket.send_json({"symbol": symbol, "error": str(exc), "updatedAt": now_iso()})
+            await asyncio.sleep(interval)
+    except WebSocketDisconnect:
+        return
+
+
 @app.get("/api/ifind/push/ticks")
 async def ifind_push_ticks(symbol: str = "600519", limit: int = 200):
     a_share = normalize_a_share_symbol(symbol)
@@ -2581,6 +2632,51 @@ async def history_analysis(market: str | None = None, symbol: str | None = None,
             limit=limit,
         )
     }
+
+
+@app.get("/api/research/qlib/status")
+async def research_qlib_status_endpoint():
+    return await asyncio.to_thread(research_qlib_status)
+
+
+@app.get("/api/research/qlib-data/status")
+async def research_qlib_data_status_endpoint():
+    return await asyncio.to_thread(research_qlib_data_pipeline_status)
+
+
+@app.post("/api/research/qlib-data/ifind-sync")
+async def research_qlib_data_ifind_sync_endpoint(payload: dict[str, Any]):
+    try:
+        return await asyncio.to_thread(research_build_qlib_data_from_ifind, payload)
+    except RuntimeError as exc:
+        if str(exc).startswith("QLIB_DATA_PIPELINE_BUSY"):
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise
+
+
+@app.post("/api/research/factor-analysis")
+async def research_factor_analysis_endpoint(payload: dict[str, Any]):
+    return await asyncio.to_thread(research_factor_analysis, payload)
+
+
+@app.post("/api/research/backtest")
+async def research_backtest_endpoint(payload: dict[str, Any]):
+    return await asyncio.to_thread(research_backtest, payload)
+
+
+@app.post("/api/research/model-training")
+async def research_model_training_endpoint(payload: dict[str, Any]):
+    return await asyncio.to_thread(research_model_training, payload)
+
+
+@app.get("/api/research/prediction")
+async def research_prediction_endpoint(symbol: str = "600519", interval: str = "1d", limit: int = 500):
+    return await asyncio.to_thread(research_prediction_score, symbol, interval, limit)
+
+
+@app.post("/api/research/portfolio-optimization")
+async def research_portfolio_optimization_endpoint(payload: dict[str, Any]):
+    return await asyncio.to_thread(research_portfolio_optimization, payload)
 
 
 @app.get("/favicon.ico", include_in_schema=False)

@@ -6,7 +6,11 @@ httpx==0.28.1
 SQLAlchemy==2.0.45
 redis==7.2.0
 duckdb==1.4.2
+pyarrow==22.0.0
 moomoo-api==10.6.6608
 numpy==2.4.6
 matplotlib==3.10.9
 backtrader==1.9.78.123
+# Optional offline research engine:
+# pyqlib
+# lightgbm

@@ -6,7 +6,9 @@ import type {
   ResearchPipelineResult,
   ResearchPipelineStatus,
   ResearchResult,
-  ResearchStatus
+  ResearchStatus,
+  PortfolioSnapshot,
+  HealthStatus
 } from "./types";
 import { CLIENT_TIME_ZONE, inferMarketTimeZone } from "./time";
 
@@ -93,4 +95,13 @@ export async function runResearchJob(kind: string, payload: Record<string, unkno
 export async function fetchPredictionScore(symbol: string, interval = "1d", limit = 500): Promise<ResearchResult> {
   const search = new URLSearchParams({ symbol, interval, limit: String(limit) });
   return requestJson<ResearchResult>(`/api/research/prediction?${search.toString()}`);
+}
+
+export async function fetchPortfolio(market = "all"): Promise<PortfolioSnapshot> {
+  const search = new URLSearchParams({ market });
+  return requestJson<PortfolioSnapshot>(`/api/portfolio?${search.toString()}`);
+}
+
+export async function fetchHealthStatus(): Promise<HealthStatus> {
+  return requestJson<HealthStatus>("/api/health");
 }

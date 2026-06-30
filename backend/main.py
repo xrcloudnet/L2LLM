@@ -2287,7 +2287,7 @@ async def add_portfolio_trade(payload: dict[str, Any]):
 
 
 @app.get("/api/market")
-async def market(symbol: str = "600519", range: str = "1d", interval: str = "1m"):
+async def market(symbol: str = "688981", range: str = "1y", interval: str = "1d"):
     range = range.strip().lower()
     interval = interval.strip().lower()
     if range not in {"1d", "5d", "1mo", "3mo", "6mo", "ytd", "1y", "3y", "5y", "10y", "all"}:
@@ -2360,7 +2360,7 @@ async def market(symbol: str = "600519", range: str = "1d", interval: str = "1m"
 
 
 @app.get("/api/realtime")
-async def realtime_quote(symbol: str = "600519"):
+async def realtime_quote(symbol: str = "688981"):
     a_share = normalize_a_share_symbol(symbol)
     if a_share:
         pushed_quote = get_ifind_push_quote(a_share["display"])
@@ -2510,7 +2510,7 @@ async def realtime_quote(symbol: str = "600519"):
 @app.websocket("/ws/ticks")
 async def websocket_ticks(
     websocket: WebSocket,
-    symbol: str = "600519",
+    symbol: str = "688981",
     interval: float = 1.0,
     marketTimeZone: str | None = None,
     clientTimeZone: str | None = None,
@@ -2538,8 +2538,66 @@ async def websocket_ticks(
         return
 
 
+def parse_watchlist_symbols(raw: str, limit: int = 30) -> list[str]:
+    symbols: list[str] = []
+    for item in re.split(r"[,\s]+", str(raw or "")):
+        value = item.strip().upper()
+        if not value:
+            continue
+        normalized_a_share = normalize_a_share_symbol(value)
+        symbol = normalized_a_share["display"] if normalized_a_share else normalize_market_response_symbol(value)
+        if symbol and symbol not in symbols:
+            symbols.append(symbol)
+        if len(symbols) >= limit:
+            break
+    return symbols or ["688981"]
+
+
+@app.websocket("/ws/watchlist")
+async def websocket_watchlist(
+    websocket: WebSocket,
+    symbols: str = "688981",
+    interval: float = 3.0,
+    marketTimeZone: str | None = None,
+    clientTimeZone: str | None = None,
+):
+    await websocket.accept()
+    watch_symbols = parse_watchlist_symbols(symbols)
+    interval = max(2.0, min(float(interval or 3.0), 30.0))
+
+    async def quote_one(symbol: str) -> dict[str, Any]:
+        try:
+            payload = await realtime_quote(symbol)
+            return {"symbol": symbol, "ok": True, "quote": payload}
+        except HTTPException as exc:
+            return {"symbol": symbol, "ok": False, "error": exc.detail, "statusCode": exc.status_code, "updatedAt": now_iso()}
+        except Exception as exc:
+            return {"symbol": symbol, "ok": False, "error": str(exc), "updatedAt": now_iso()}
+
+    try:
+        while True:
+            started_at = time.perf_counter()
+            quotes = await asyncio.gather(*(quote_one(symbol) for symbol in watch_symbols))
+            ok_count = sum(1 for item in quotes if item.get("ok"))
+            await websocket.send_json(
+                {
+                    "kind": "watchlist",
+                    "symbols": watch_symbols,
+                    "count": len(watch_symbols),
+                    "okCount": ok_count,
+                    "quotes": quotes,
+                    "interval": interval,
+                    "latencyMs": round((time.perf_counter() - started_at) * 1000, 2),
+                    "updatedAt": now_iso(),
+                }
+            )
+            await asyncio.sleep(interval)
+    except WebSocketDisconnect:
+        return
+
+
 @app.get("/api/ifind/push/ticks")
-async def ifind_push_ticks(symbol: str = "600519", limit: int = 200):
+async def ifind_push_ticks(symbol: str = "688981", limit: int = 200):
     a_share = normalize_a_share_symbol(symbol)
     if not a_share:
         raise HTTPException(status_code=400, detail="Only A-share symbols are supported")
@@ -2670,7 +2728,7 @@ async def research_model_training_endpoint(payload: dict[str, Any]):
 
 
 @app.get("/api/research/prediction")
-async def research_prediction_endpoint(symbol: str = "600519", interval: str = "1d", limit: int = 500):
+async def research_prediction_endpoint(symbol: str = "688981", interval: str = "1d", limit: int = 500):
     return await asyncio.to_thread(research_prediction_score, symbol, interval, limit)
 
 

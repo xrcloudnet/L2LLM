@@ -1,7 +1,9 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   analyzeMarket,
+  fetchHealthStatus,
   fetchMarket,
+  fetchPortfolio,
   fetchPredictionScore,
   fetchResearchPipelineStatus,
   fetchResearchStatus,
@@ -12,7 +14,7 @@ import { PixiKlineChart } from "./charts/PixiKlineChart";
 import { PixiOrderBookHeatmap } from "./charts/PixiOrderBookHeatmap";
 import { bookImbalance, buildTradePrints, detectIceberg, levelVolume, mainFlow } from "./microstructure";
 import { CLIENT_TIME_ZONE, inferMarketTimeZone } from "./time";
-import { openTickStream } from "./wsTicks";
+import { openTickStream, openWatchlistStream } from "./wsTicks";
 import type {
   AnalysisPayload,
   KlinePattern,
@@ -20,22 +22,50 @@ import type {
   LocalAnalysis,
   LocalSignal,
   MarketPayload,
+  OrderBook,
   OrderBookLevel,
+  PortfolioSnapshot,
   RealtimeTick,
   ResearchPipelineResult,
   ResearchPipelineStatus,
   ResearchResult,
   ResearchStatus,
-  ThirdPartyAnalysis
+  ThirdPartyAnalysis,
+  HealthStatus
 } from "./types";
 import "./styles.css";
 
 const defaultParams: LoadParams = {
-  symbol: "600519",
-  range: "1d",
-  interval: "1m",
+  symbol: "688981",
+  range: "1y",
+  interval: "1d",
   marketTimeZone: "Asia/Shanghai"
 };
+
+const monitorWatchlistStorageKey = "l2llm.monitor.watchlist.v1";
+const monitorDefaultWatchlist = ["688981", "600584", "000063", "JD", "AAPL", "0700.HK"];
+
+function normalizeMonitorSymbol(symbol: string) {
+  return symbol.trim().toUpperCase();
+}
+
+function uniqueMonitorSymbols(symbols: string[]) {
+  return Array.from(new Set(symbols.map(normalizeMonitorSymbol).filter(Boolean)));
+}
+
+function loadMonitorWatchlist(defaultSymbol: string) {
+  const fallback = uniqueMonitorSymbols([defaultSymbol, ...monitorDefaultWatchlist]);
+  try {
+    const raw = window.localStorage.getItem(monitorWatchlistStorageKey);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return fallback;
+    const saved = uniqueMonitorSymbols(parsed.map((item) => String(item || "")));
+    return saved.length ? saved : fallback;
+  } catch {
+    return fallback;
+  }
+}
 
 function fmt(value: unknown, digits = 2) {
   const numeric = Number(value);
@@ -94,23 +124,51 @@ function compactReason(value?: string) {
   return value.length > 180 ? `${value.slice(0, 180)}...` : value;
 }
 
+function streamTone(status: string) {
+  const value = status.toLowerCase();
+  if (value.includes("websocket connected") || value.includes("watchlist websocket")) return "bull";
+  if (value.includes("polling")) return "neutral";
+  if (value.includes("error") || value.includes("failed")) return "bear";
+  return "neutral";
+}
+
+function streamNeedsAlert(status: string) {
+  const value = status.toLowerCase();
+  return value.includes("error") || value.includes("failed");
+}
+
 function hasPendingThirdParty(analysis: AnalysisPayload | null) {
   const thirdParty = analysis?.thirdParty;
   return [thirdParty?.chart, thirdParty?.micro, thirdParty].some((item) => item?.aiStatus === "pending");
 }
 
-function initialPage(): "live" | "research" {
-  return new URLSearchParams(window.location.search).get("page") === "research" ? "research" : "live";
+type AppPage = "live" | "research" | "monitor";
+
+function initialPage(): AppPage {
+  const page = new URLSearchParams(window.location.search).get("page");
+  return page === "research" || page === "monitor" ? page : "live";
 }
 
-function openPage(page: "live" | "research") {
+function openPage(page: AppPage) {
   const url = new URL(window.location.href);
   url.searchParams.set("page", page);
   window.open(url.toString(), "_blank", "noopener,noreferrer");
 }
 
+function pageTitle(page: AppPage) {
+  if (page === "research") return "Research Lab";
+  if (page === "monitor") return "Monitor";
+  return "L2LLM Live Market";
+}
+
+function pageSubtitle(page: AppPage, market: MarketPayload | null, params: LoadParams, displayQuote: { provider?: string }, marketTimeZone: string) {
+  if (page === "research") return "Offline research, factor validation, backtest, model factory, prediction score, portfolio optimization";
+  if (page === "monitor") return "Market, strategy, order, fill, position, risk, system health, alert and intervention monitor";
+  return `${market?.symbol || params.symbol} | ${market?.exchange || "--"} | ${displayQuote.provider} | Market TZ ${marketTimeZone} | Client TZ ${CLIENT_TIME_ZONE}`;
+}
+
 export default function App() {
-  const [activePage] = useState<"live" | "research">(() => initialPage());
+  const [activePage] = useState<AppPage>(() => initialPage());
   const [params, setParams] = useState<LoadParams>(defaultParams);
   const [draft, setDraft] = useState(defaultParams);
   const [market, setMarket] = useState<MarketPayload | null>(null);
@@ -257,12 +315,13 @@ export default function App() {
     <main className="app-shell">
       <header className="topbar">
         <div>
-          <h1>{activePage === "live" ? "L2LLM Live Market" : "Research Lab"}</h1>
-          <p>{activePage === "live" ? `${market?.symbol || params.symbol} | ${market?.exchange || "--"} | ${displayQuote.provider} | Market TZ ${marketTimeZone} | Client TZ ${CLIENT_TIME_ZONE}` : "Offline research, factor validation, backtest, model factory, prediction score, portfolio optimization"}</p>
+          <h1>{pageTitle(activePage)}</h1>
+          <p>{pageSubtitle(activePage, market, params, displayQuote, marketTimeZone)}</p>
         </div>
         <div className="page-tabs">
           <button className={activePage === "live" ? "active" : ""} onClick={() => openPage("live")}>Live Market</button>
           <button className={activePage === "research" ? "active" : ""} onClick={() => openPage("research")}>Research Lab</button>
+          <button className={activePage === "monitor" ? "active" : ""} onClick={() => openPage("monitor")}>Monitor</button>
         </div>
         {activePage === "live" ? <form className="controls" onSubmit={onSubmit}>
           <input value={draft.symbol} onChange={(event) => setDraft({ ...draft, symbol: event.target.value })} />
@@ -278,7 +337,7 @@ export default function App() {
 
       {error ? <div className="error-line">{error}</div> : null}
 
-      {activePage === "research" ? <ResearchLab defaultSymbol={params.symbol} /> : <>
+      {activePage === "research" ? <ResearchLab defaultSymbol={params.symbol} /> : activePage === "monitor" ? <MonitorPage defaultSymbol={params.symbol} /> : <>
       <section className="quote-strip">
         <div><span>Last Price</span><strong>{fmt(displayQuote.price, 3)}</strong></div>
         <div><span>Change</span><strong className={Number(displayQuote.changePercent) >= 0 ? "bull" : "bear"}>{pct(displayQuote.changePercent)}</strong></div>
@@ -401,12 +460,502 @@ export default function App() {
   );
 }
 
+function MonitorPage({ defaultSymbol }: { defaultSymbol: string }) {
+  const monitorChartDefaults = {
+    range: "1y",
+    interval: "1d"
+  };
+  const initialMonitorSymbol = defaultSymbol || "688981";
+  const [watchlist, setWatchlist] = useState<string[]>(() => loadMonitorWatchlist(initialMonitorSymbol));
+  const [watchlistInput, setWatchlistInput] = useState("");
+  const [watchlistDirty, setWatchlistDirty] = useState(false);
+  const [watchlistSavedAt, setWatchlistSavedAt] = useState("");
+  const [selectedSymbol, setSelectedSymbol] = useState(defaultSymbol || "688981");
+  const [monitorParams, setMonitorParams] = useState<LoadParams>(() => ({
+    symbol: defaultSymbol || "688981",
+    range: monitorChartDefaults.range,
+    interval: monitorChartDefaults.interval,
+    marketTimeZone: inferMarketTimeZone(defaultSymbol || "688981")
+  }));
+  const [watchlistQuotes, setWatchlistQuotes] = useState<Record<string, RealtimeTick>>({});
+  const [watchlistStatus, setWatchlistStatus] = useState("waiting");
+  const [market, setMarket] = useState<MarketPayload | null>(null);
+  const [analysis, setAnalysis] = useState<AnalysisPayload | null>(null);
+  const [latestTick, setLatestTick] = useState<RealtimeTick | null>(null);
+  const [ticks, setTicks] = useState<RealtimeTick[]>([]);
+  const [portfolio, setPortfolio] = useState<PortfolioSnapshot | null>(null);
+  const [health, setHealth] = useState<HealthStatus | null>(null);
+  const [streamStatus, setStreamStatus] = useState("waiting");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const ticksRef = useRef<RealtimeTick[]>([]);
+  const marketRef = useRef<MarketPayload | null>(null);
+
+  useEffect(() => {
+    const stream = openWatchlistStream(
+      watchlist,
+      (snapshot, quotes) => {
+        setWatchlistQuotes(quotes);
+        setWatchlistStatus(`${snapshot.okCount}/${snapshot.count} live | ws`);
+      },
+      (status) => setWatchlistStatus(status),
+      3
+    );
+    return () => stream.close();
+  }, [watchlist]);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadMarket() {
+      setLoading(true);
+      setError("");
+      setLatestTick(null);
+      setTicks([]);
+      ticksRef.current = [];
+      try {
+        const nextMarket = await fetchMarket(monitorParams);
+        if (cancelled) return;
+        marketRef.current = nextMarket;
+        setMarket(nextMarket);
+        const nextAnalysis = await analyzeMarket(nextMarket, monitorParams, ticksRef.current);
+        if (!cancelled) setAnalysis(nextAnalysis);
+      } catch (err) {
+        if (!cancelled) setError(err instanceof Error ? err.message : "Monitor market load failed");
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }
+    loadMarket();
+    return () => {
+      cancelled = true;
+    };
+  }, [monitorParams]);
+
+  useEffect(() => {
+    const stream = openTickStream(
+      monitorParams.symbol,
+      (tick) => {
+        setLatestTick(tick);
+        setTicks((items) => {
+          const next = [...items, tick].slice(-360);
+          ticksRef.current = next;
+          return next;
+        });
+        if (tick.orderBook || tick.fundFlow) {
+          setMarket((current) => current ? {
+            ...current,
+            orderBook: tick.orderBook || current.orderBook,
+            fundFlow: tick.fundFlow || current.fundFlow
+          } : current);
+        }
+      },
+      (status) => setStreamStatus(status),
+      monitorParams.marketTimeZone || inferMarketTimeZone(monitorParams.symbol, market?.marketType)
+    );
+    return () => stream.close();
+  }, [monitorParams.symbol, monitorParams.marketTimeZone, market?.marketType]);
+
+  useEffect(() => {
+    marketRef.current = market;
+  }, [market]);
+
+  useEffect(() => {
+    const timer = window.setInterval(async () => {
+      const currentMarket = marketRef.current;
+      if (!currentMarket) return;
+      try {
+        const nextAnalysis = await analyzeMarket(currentMarket, monitorParams, ticksRef.current);
+        setAnalysis(nextAnalysis);
+      } catch {
+        // Keep the last monitor signal during transient analysis refresh failures.
+      }
+    }, 8000);
+    return () => window.clearInterval(timer);
+  }, [monitorParams]);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadStatus() {
+      try {
+        const [nextPortfolio, nextHealth] = await Promise.all([
+          fetchPortfolio("all"),
+          fetchHealthStatus()
+        ]);
+        if (!cancelled) {
+          setPortfolio(nextPortfolio);
+          setHealth(nextHealth);
+        }
+      } catch (err) {
+        if (!cancelled) setError(err instanceof Error ? err.message : "Monitor status load failed");
+      }
+    }
+    loadStatus();
+    const timer = window.setInterval(loadStatus, 15000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const orderBook = market?.orderBook || {};
+  const prints = useMemo(() => buildTradePrints(ticks), [ticks]);
+  const iceberg = useMemo(() => detectIceberg(orderBook, prints), [orderBook, prints]);
+  const flow = useMemo(() => mainFlow(market, prints), [market, prints]);
+  const imbalance = useMemo(() => bookImbalance(orderBook), [orderBook]);
+  const local = (analysis?.local || analysis || null) as LocalAnalysis | null;
+  const micro = analysis?.thirdParty?.micro;
+  const positions = Array.isArray(portfolio?.positions) ? portfolio.positions : [];
+  const trades = Array.isArray(portfolio?.trades) ? portfolio.trades : [];
+  const selectedPosition = positions.find((item) => String(item.symbol || "").toUpperCase() === market?.symbol?.toUpperCase());
+  const account = portfolio?.account || {};
+  const positionRatio = Number(account.positionRatio ?? account.position_ratio ?? 0);
+  const riskScore = Number(local?.signals?.riskLevel?.score ?? 0);
+  const riskState = riskScore >= 68 ? "High Risk" : riskScore >= 45 ? "Watch" : "Normal";
+  const targetWeight = Math.max(0, Math.min(0.25, Number(local?.confidence || 0) / 400));
+  const actualWeight = Number(selectedPosition?.marketValue || 0) / Math.max(Number(account.equity || 0), 1);
+  const latestPrice = latestTick?.price ?? market?.quote?.price;
+  const alerts = buildMonitorAlerts({
+    health,
+    streamStatus,
+    riskState,
+    riskScore,
+    icebergDetected: iceberg.detected,
+    imbalance,
+    analysis: local,
+    orderBook
+  });
+
+  const selectSymbol = (symbol: string) => {
+    const normalized = normalizeMonitorSymbol(symbol);
+    if (!normalized) return;
+    setSelectedSymbol(normalized);
+    setMonitorParams({
+      symbol: normalized,
+      range: monitorChartDefaults.range,
+      interval: monitorChartDefaults.interval,
+      marketTimeZone: inferMarketTimeZone(normalized)
+    });
+  };
+
+  const addWatchlistSymbol = () => {
+    const normalized = normalizeMonitorSymbol(watchlistInput);
+    if (!normalized) return;
+    setWatchlist((items) => uniqueMonitorSymbols([...items, normalized]));
+    setWatchlistInput("");
+    setWatchlistDirty(true);
+  };
+
+  const removeWatchlistSymbol = (symbol: string) => {
+    const normalized = normalizeMonitorSymbol(symbol);
+    const next = watchlist.filter((item) => item.toUpperCase() !== normalized);
+    setWatchlist(next);
+    setWatchlistDirty(true);
+    if (selectedSymbol.toUpperCase() === normalized && next.length) {
+      selectSymbol(next[0]);
+    }
+  };
+
+  const saveWatchlist = () => {
+    try {
+      window.localStorage.setItem(monitorWatchlistStorageKey, JSON.stringify(watchlist));
+      setWatchlistDirty(false);
+      setWatchlistSavedAt(new Date().toLocaleTimeString());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Watchlist save failed");
+    }
+  };
+
+  const watchlistMeta = `${watchlistStatus}${watchlistDirty ? " | unsaved" : watchlistSavedAt ? ` | saved ${watchlistSavedAt}` : ""}`;
+
+  return (
+    <section className="monitor-page">
+      {error ? <div className="error-line">{error}</div> : null}
+
+      <section className="monitor-top-grid">
+        <MetricTile label="Account Equity" value={fmt(account.equity, 2)} />
+        <MetricTile label="Today PnL" value={fmt(account.todayPnl ?? account.dailyPnl ?? account.totalPnl, 2)} tone={Number(account.todayPnl ?? account.dailyPnl ?? account.totalPnl) >= 0 ? "bull" : "bear"} />
+        <MetricTile label="Total Position" value={`${fmt(positionRatio * 100, 1)}%`} tone={positionRatio > 0.8 ? "bear" : positionRatio > 0.55 ? "neutral" : "bull"} />
+        <MetricTile label="Risk State" value={riskState} tone={riskState === "High Risk" ? "bear" : riskState === "Watch" ? "neutral" : "bull"} />
+        <MetricTile label="System Health" value={health?.ok ? "OK" : "Check"} tone={health?.ok ? "bull" : "bear"} />
+        <MetricTile label="Stream" value={streamStatus} tone={streamTone(streamStatus)} />
+      </section>
+
+      <section className="monitor-layout">
+        <aside className="panel monitor-watchlist">
+          <div className="panel-title">
+            <h2>Market Monitor</h2>
+            <span>{watchlistMeta}</span>
+          </div>
+          <div className="watchlist-toolbar">
+            <input
+              value={watchlistInput}
+              placeholder="Symbol"
+              onChange={(event) => setWatchlistInput(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") addWatchlistSymbol();
+              }}
+            />
+            <button type="button" onClick={addWatchlistSymbol}>Add</button>
+            <button type="button" onClick={saveWatchlist} disabled={!watchlistDirty}>Save</button>
+            <button type="button" onClick={() => removeWatchlistSymbol(selectedSymbol)} disabled={!watchlist.length}>Delete</button>
+          </div>
+          <div className="watchlist-items">
+            {watchlist.map((symbol) => (
+              <WatchlistButton
+                key={symbol}
+                symbol={symbol}
+                quote={watchlistQuotes[symbol.toUpperCase()]}
+                selected={symbol.toUpperCase() === selectedSymbol.toUpperCase()}
+                selectedPrice={symbol.toUpperCase() === market?.symbol?.toUpperCase() ? latestPrice : undefined}
+                onClick={() => selectSymbol(symbol)}
+              />
+            ))}
+          </div>
+          <div className="strategy-targets">
+            <h3>Strategy Universe</h3>
+            {["MACD Intraday", "Wyckoff Phase", "DDE Flow", "Microstructure"].map((name) => (
+              <div className="monitor-line" key={name}>
+                <span>{name}</span>
+                <strong>{name === "MACD Intraday" ? signalText(local?.signals?.secondsMacd) : name === "Wyckoff Phase" ? signalText(local?.signals?.wyckoff) : name === "DDE Flow" ? signalText(local?.signals?.ddeFlow) : micro?.signalLabel || "--"}</strong>
+              </div>
+            ))}
+          </div>
+        </aside>
+
+        <section className="monitor-center">
+          <section className="chart-panel monitor-chart">
+            <div className="panel-title">
+              <h2>{market?.symbol || monitorParams.symbol} Daily K-line</h2>
+              <span>{monitorParams.range} / {monitorParams.interval} | {loading ? "loading" : `${market?.candles?.length || 0} bars`} | {market?.provider || "--"}</span>
+            </div>
+            <PixiKlineChart market={market} latestTick={latestTick} />
+          </section>
+
+          <section className="monitor-market-grid">
+            <section className="panel">
+              <div className="panel-title">
+                <h2>Order Book</h2>
+                <span>{orderBook.provider || "--"} | {fmt(imbalance, 3)}</span>
+              </div>
+              <div className="book-grid">
+                <BookSide title="Bids" levels={orderBook.bids || []} />
+                <BookSide title="Asks" levels={orderBook.asks || []} />
+              </div>
+            </section>
+            <section className="panel">
+              <div className="panel-title">
+                <h2>Time & Sales</h2>
+                <span>{prints.length} prints</span>
+              </div>
+              <div className="tape-list monitor-tape">
+                {prints.slice(-10).reverse().map((print, index) => (
+                  <div className={`tape-row ${print.side} ${print.large ? "large-print" : ""}`} key={`${print.time}-${index}`}>
+                    <span>{print.side === "buy" ? "B" : print.side === "sell" ? "S" : "N"}</span>
+                    <strong>{fmt(print.price, 3)}</strong>
+                    <span>{fmt(print.volumeDelta || print.volume, 0)}</span>
+                    <em>{print.large ? "Block" : ""}</em>
+                  </div>
+                ))}
+              </div>
+            </section>
+          </section>
+        </section>
+
+        <aside className="panel monitor-right">
+          <div className="panel-title">
+            <h2>Strategy & Position</h2>
+            <span>{local?.direction || "--"}</span>
+          </div>
+          <div className="monitor-signal-stack">
+            <MetricTile label="Strategy Signal" value={signalText(local?.signals?.secondsMacd)} tone={signalTone(local?.signals?.secondsMacd)} />
+            <MetricTile label="Target / Actual" value={`${fmt(targetWeight * 100, 1)}% / ${fmt(actualWeight * 100, 1)}%`} />
+            <MetricTile label="Risk Score" value={riskScore || "--"} tone={riskState === "High Risk" ? "bear" : riskState === "Watch" ? "neutral" : "bull"} />
+            <MetricTile label="Iceberg" value={`${iceberg.side} ${iceberg.confidence}%`} tone={iceberg.detected ? "neutral" : "bull"} />
+          </div>
+          <div className="monitor-line"><span>Position Qty</span><strong>{fmt(selectedPosition?.quantity, 0)}</strong></div>
+          <div className="monitor-line"><span>Avg Cost</span><strong>{fmt(selectedPosition?.averageCost ?? selectedPosition?.avgCost, 3)}</strong></div>
+          <div className="monitor-line"><span>Unrealized PnL</span><strong className={Number(selectedPosition?.unrealizedPnl) >= 0 ? "bull" : "bear"}>{fmt(selectedPosition?.unrealizedPnl, 2)}</strong></div>
+          <div className="monitor-line"><span>Take Profit / Stop Loss</span><strong>{fmt(selectedPosition?.takeProfit, 3)} / {fmt(selectedPosition?.stopLoss, 3)}</strong></div>
+          <p className="summary">{local?.summary || "Waiting for strategy signal."}</p>
+          <div className="intervention-bar">
+            <button disabled>Pause Strategy</button>
+            <button disabled>Reduce Risk</button>
+            <button disabled>Broker Off</button>
+          </div>
+        </aside>
+      </section>
+
+      <section className="monitor-bottom-grid">
+        <MonitorTable
+          title="Orders"
+          subtitle="watch only"
+          rows={[
+            { time: "--", symbol: market?.symbol || monitorParams.symbol, side: "No broker", qty: "--", status: "Standby" }
+          ]}
+        />
+        <MonitorTable
+          title="Fills"
+          subtitle={`${trades.length} trades`}
+          rows={trades.slice(-5).reverse().map((trade) => ({
+            time: String(trade.time || "--"),
+            symbol: String(trade.symbol || "--"),
+            side: String(trade.side || "--"),
+            qty: fmt(trade.quantity, 0),
+            status: fmt(trade.price, 3)
+          }))}
+        />
+        <MonitorTable
+          title="Positions"
+          subtitle={`${positions.length} rows`}
+          rows={positions.slice(0, 6).map((position) => ({
+            time: String(position.market || "--"),
+            symbol: String(position.symbol || "--"),
+            side: fmt(position.quantity, 0),
+            qty: fmt(position.marketValue, 2),
+            status: fmt(position.unrealizedPnl, 2)
+          }))}
+        />
+        <section className="panel monitor-log-panel">
+          <div className="panel-title">
+            <h2>Logs</h2>
+            <span>{new Date().toLocaleTimeString()}</span>
+          </div>
+          <div className="monitor-log-list">
+            <div>Monitor loaded for {market?.symbol || monitorParams.symbol}</div>
+            <div>Market provider: {market?.provider || "--"}</div>
+            <div>AI status: {analysis?.thirdParty?.micro?.aiStatus || "local only"}</div>
+            <div>Order routing: disabled until broker integration</div>
+          </div>
+        </section>
+      </section>
+
+      <section className="panel monitor-alert-panel">
+        <div className="panel-title">
+          <h2>Alerts & Intervention</h2>
+          <span>{alerts.length} active</span>
+        </div>
+        <div className="alert-grid">
+          {alerts.map((alert) => (
+            <div className={`alert-card ${alert.level}`} key={alert.title}>
+              <strong>{alert.title}</strong>
+              <span>{alert.message}</span>
+            </div>
+          ))}
+        </div>
+      </section>
+    </section>
+  );
+}
+
+function WatchlistButton({
+  symbol,
+  quote,
+  selected,
+  selectedPrice,
+  onClick
+}: {
+  symbol: string;
+  quote?: RealtimeTick;
+  selected: boolean;
+  selectedPrice?: number;
+  onClick: () => void;
+}) {
+  const price = selectedPrice ?? quote?.price;
+  const changePercent = quote?.changePercent;
+  const changeClass = Number.isFinite(Number(changePercent)) ? Number(changePercent) >= 0 ? "bull" : "bear" : "neutral";
+  return (
+    <div className={`watchlist-row ${selected ? "active" : ""}`}>
+      <button className="watchlist-main" type="button" onClick={onClick}>
+        <span>
+          <strong>{symbol}</strong>
+          <em>{quote?.provider || "waiting"}</em>
+        </span>
+        <span className="watchlist-price">
+          <strong>{fmt(price, 3)}</strong>
+          <em className={changeClass}>{pct(changePercent)}</em>
+        </span>
+      </button>
+    </div>
+  );
+}
+
+function buildMonitorAlerts({
+  health,
+  streamStatus,
+  riskState,
+  riskScore,
+  icebergDetected,
+  imbalance,
+  analysis,
+  orderBook
+}: {
+  health: HealthStatus | null;
+  streamStatus: string;
+  riskState: string;
+  riskScore: number;
+  icebergDetected: boolean;
+  imbalance: number;
+  analysis: LocalAnalysis | null;
+  orderBook: OrderBook;
+}) {
+  const alerts: Array<{ level: "ok" | "warn" | "danger"; title: string; message: string }> = [];
+  alerts.push({
+    level: health?.ok ? "ok" : "danger",
+    title: "System Health",
+    message: health?.ok ? "Backend, cache and storage are reachable." : "Health endpoint reports a degraded state."
+  });
+  if (streamNeedsAlert(streamStatus)) {
+    alerts.push({ level: "danger", title: "Market Stream", message: `Realtime stream status is ${streamStatus}.` });
+  }
+  if (riskState !== "Normal") {
+    alerts.push({ level: riskState === "High Risk" ? "danger" : "warn", title: "Risk Control", message: `Local risk score is ${fmt(riskScore, 0)}.` });
+  }
+  if (Math.abs(imbalance) > 0.35) {
+    alerts.push({ level: "warn", title: "Order Book Imbalance", message: `Book imbalance is ${fmt(imbalance, 3)} from ${String(orderBook.provider || "current provider")}.` });
+  }
+  if (icebergDetected) {
+    alerts.push({ level: "warn", title: "Iceberg Watch", message: "Potential hidden liquidity pattern detected in book/tape observations." });
+  }
+  if (analysis?.signals?.bullTrap?.label === "高") {
+    alerts.push({ level: "danger", title: "Bull Trap", message: "Local AI flags elevated bull-trap risk." });
+  }
+  if (alerts.length === 1 && alerts[0].level === "ok") {
+    alerts.push({ level: "ok", title: "Intervention", message: "No manual intervention is required. Broker execution remains disabled." });
+  }
+  return alerts;
+}
+
+function MonitorTable({ title, subtitle, rows }: { title: string; subtitle: string; rows: Array<Record<string, unknown>> }) {
+  return (
+    <section className="panel monitor-table-panel">
+      <div className="panel-title">
+        <h2>{title}</h2>
+        <span>{subtitle}</span>
+      </div>
+      <div className="monitor-table">
+        <div className="monitor-table-row head">
+          <span>Time</span><span>Symbol</span><span>Side/Qty</span><span>Value</span><span>Status</span>
+        </div>
+        {(rows.length ? rows : [{ time: "--", symbol: "--", side: "--", qty: "--", status: "Empty" }]).map((row, index) => (
+          <div className="monitor-table-row" key={`${title}-${index}`}>
+            <span>{String(row.time ?? "--")}</span>
+            <span>{String(row.symbol ?? "--")}</span>
+            <span>{String(row.side ?? "--")}</span>
+            <span>{String(row.qty ?? "--")}</span>
+            <span>{String(row.status ?? "--")}</span>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 function ResearchLab({ defaultSymbol }: { defaultSymbol: string }) {
-  const [symbol, setSymbol] = useState(defaultSymbol || "600519");
+  const [symbol, setSymbol] = useState(defaultSymbol || "688981");
   const [interval, setInterval] = useState("1d");
   const [factorSet, setFactorSet] = useState("Alpha158");
-  const [symbols, setSymbols] = useState(defaultSymbol || "600519");
-  const [startDate, setStartDate] = useState("2018-01-01");
+  const [symbols, setSymbols] = useState(defaultSymbol || "688981");
+  const [startDate, setStartDate] = useState("2024-01-01");
   const [endDate, setEndDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [status, setStatus] = useState<ResearchStatus | null>(null);
   const [pipelineStatus, setPipelineStatus] = useState<ResearchPipelineStatus | null>(null);
@@ -436,7 +985,7 @@ function ResearchLab({ defaultSymbol }: { defaultSymbol: string }) {
   }, []);
 
   const basePayload = () => ({
-    symbol: symbol.trim() || "600519",
+    symbol: symbol.trim() || "688981",
     interval,
     factorSet,
     horizon: 5,
@@ -449,7 +998,7 @@ function ResearchLab({ defaultSymbol }: { defaultSymbol: string }) {
     try {
       let result: ResearchResult;
       if (kind === "prediction") {
-        result = await fetchPredictionScore(symbol.trim() || "600519", interval, 800);
+        result = await fetchPredictionScore(symbol.trim() || "688981", interval, 800);
       } else if (kind === "optimize") {
         result = await runResearchJob("optimize", {
           interval,

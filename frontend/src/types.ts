@@ -274,3 +274,59 @@ export interface ResearchResult {
   curve?: Array<Record<string, unknown>>;
   available?: boolean;
 }
+
+export interface PortfolioPosition {
+  market?: string;
+  symbol?: string;
+  quantity?: number;
+  averageCost?: number;
+  cost?: number;
+  marketValue?: number;
+  unrealizedPnl?: number;
+  unrealizedPnlPercent?: number;
+  takeProfit?: number | null;
+  stopLoss?: number | null;
+  [key: string]: unknown;
+}
+
+export interface PortfolioTrade {
+  id?: string;
+  market?: string;
+  symbol?: string;
+  side?: string;
+  quantity?: number;
+  price?: number;
+  time?: string;
+  takeProfit?: number | null;
+  stopLoss?: number | null;
+  note?: string;
+  [key: string]: unknown;
+}
+
+export interface PortfolioSnapshot {
+  market?: string;
+  account?: {
+    equity?: number;
+    cost?: number;
+    marketValue?: number;
+    totalPnl?: number;
+    totalPnlPercent?: number;
+    positionRatio?: number;
+    [key: string]: unknown;
+  };
+  positions?: PortfolioPosition[];
+  trades?: PortfolioTrade[];
+  summary?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface HealthStatus {
+  ok?: boolean;
+  runtime?: string;
+  data?: Record<string, unknown>;
+  features?: Record<string, unknown>;
+  cache?: Record<string, unknown>;
+  storage?: Record<string, unknown>;
+  ai?: Record<string, unknown>;
+  [key: string]: unknown;
+}
